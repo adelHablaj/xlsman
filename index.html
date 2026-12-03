@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>أداة Excel — تقسيم وتجميع</title>
+
+  <!-- ── Feuille de styles ── -->
+  <link rel="stylesheet" href="styles.css">
+
+  <!-- ── Application installable (Android, Windows) ── -->
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#1F4E79">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+
+  <!-- ── Bibliothèques locales (dossier vendor/, fonctionnement sans internet) ──
+       Copies exactes de cdnjs (empreintes sha512 vérifiées le 2026-12-03).
+       Si le dossier vendor/ manque, app.js les charge depuis le CDN (connexion requise). -->
+  <script src="vendor/xlsx.full.min.js"></script>
+  <script src="vendor/jszip.min.js"></script>
+  <!-- ExcelJS : écrit les fichiers produits en gardant la mise en forme du fichier d'origine (gabarit) -->
+  <script src="vendor/exceljs.min.js"></script>
+</head>
+<body>
+
+<!-- ══════════════════════════
+     EN-TÊTE
+══════════════════════════ -->
+<header>
+  <div class="logo">📊</div>
+  <h1>أداة Excel — تقسيم وتجميع</h1>
+  <p>المديرية الإقليمية — وزارة التربية الوطنية — تاوريرت</p>
+</header>
+
+<!-- ══════════════════════════
+     SÉLECTEUR DE MODE
+══════════════════════════ -->
+<div class="mode-switcher">
+  <button class="mode-btn active" onclick="switchMode('split')">✂️ تقسيم الملف</button>
+  <button class="mode-btn"        onclick="switchMode('merge')">🔗 تجميع الملفات</button>
+</div>
+
+<!-- ══════════════════════════
+     CONTENEUR PRINCIPAL
+══════════════════════════ -->
+<div class="container">
+
+  <!-- Mémoriser les réglages (désactivé par défaut : rien n'est stocké) -->
+  <div class="memo">
+    <label><input type="checkbox" id="optMemo"> تذكّر إعداداتي على هذا الجهاز</label>
+  </div>
+
+  <!-- ───────────── MODE SPLIT ───────────── -->
+  <div class="section active" id="splitSection">
+
+    <!-- Zone de dépôt -->
+    <div class="dropzone" id="splitDrop" onclick="document.getElementById('splitInput').click()">
+      <input type="file" id="splitInput" accept=".xlsx,.xls,.csv">
+      <div class="dz-icon">📂</div>
+      <div class="dz-title" id="splitDzTitle">اختر ملف Excel أو اسحبه هنا</div>
+      <div class="dz-sub"   id="splitDzSub">يدعم .xlsx — .xls — .csv</div>
+    </div>
+
+    <!-- Sélecteur de feuille (affiché si multi-feuilles) -->
+    <div class="card hidden" id="sheetCard">
+      <span class="label">اختر الورقة</span>
+      <div id="sheetTabs" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:.25rem;"></div>
+    </div>
+
+    <!-- Sélecteur de ligne d'en-tête -->
+    <div class="card hidden" id="headerRowCard">
+      <span class="label">رأس الجدول — سطر البداية وعدد الأسطر</span>
+      <div class="hr-wrap">
+        <div class="hr-ctrl">
+          <button class="hr-btn" onclick="changeHeaderRow(-1)">−</button>
+          <input type="number" id="headerRowInput" data-memo class="hr-input" value="1" min="1" max="200">
+          <button class="hr-btn" onclick="changeHeaderRow(+1)">+</button>
+          <label class="hr-lbl" for="headerCountInput">عدد الأسطر</label>
+          <input type="number" id="headerCountInput" data-memo class="hr-input" value="1" min="1" max="10">
+          <button class="hr-apply" onclick="applyHeaderRow()">↩ تطبيق</button>
+        </div>
+        <div class="hr-preview" id="hrPreview">
+          <span class="pr-empty">محتوى السطر المحدد سيظهر هنا</span>
+        </div>
+        <!-- Aperçu des 5 premières lignes de données -->
+        <div class="apercu-wrap"><table class="apercu" id="dataPreview"></table></div>
+      </div>
+    </div>
+
+    <!-- Configuration du découpage -->
+    <div class="card hidden" id="splitConfigCard">
+      <div class="options options-haut">
+        <label>طريقة التقسيم:
+          <select id="splitMode" data-memo>
+            <option value="col">حسب قيمة عمود</option>
+            <option value="n">حسب عدد الأسطر</option>
+          </select></label>
+        <label id="chunkLbl" class="hidden">عدد الأسطر في كل ملف:
+          <input type="number" id="chunkSize" data-memo value="100" min="1"></label>
+      </div>
+
+      <span class="label">عمود التقسيم</span>
+      <select id="colSelect"></select>
+      <span class="label label-2">عمود إضافي للتقسيم (اختياري)</span>
+      <select id="colSelect2"></select>
+
+      <div class="stats">
+        <div class="stat">
+          <div class="stat-val" id="stRows">-</div>
+          <div class="stat-lbl">إجمالي الصفوف</div>
+        </div>
+        <div class="stat">
+          <div class="stat-val" id="stCols">-</div>
+          <div class="stat-lbl">الأعمدة</div>
+        </div>
+        <div class="stat">
+          <div class="stat-val" id="stUniq">-</div>
+          <div class="stat-lbl">قيمة فريدة</div>
+        </div>
+      </div>
+
+      <!-- Valeurs presque identiques (ex. مدرسة / مدرسه) : avertissement -->
+      <div class="warn-box" id="similarBox"></div>
+
+      <!-- Options de découpage (toutes désactivées par défaut) -->
+      <div class="options" id="splitOptions">
+        <label><input type="checkbox" id="optSummary" data-memo> إضافة ملف ملخص (عدد الصفوف لكل مجموعة)</label>
+        <label><input type="checkbox" id="optOneBook" data-memo> ملف Excel واحد: ورقة لكل مجموعة (بدل ملف ZIP)</label>
+        <label><input type="checkbox" id="optUnifier" data-memo> دمج القيم المتشابهة في ملف واحد (يُسمّى بالشكل الأكثر تكراراً)</label>
+      </div>
+
+      <!-- Filtre avant découpage : une ou plusieurs colonnes ; tout est gardé par défaut -->
+      <div class="filtre">
+        <div class="filtre-ctrl">
+          <label for="filterCol">تصفية قبل التقسيم — العمود:</label>
+          <select id="filterCol"></select>
+          <button class="hr-apply" onclick="reinitialiserFiltres()">إلغاء التصفية</button>
+        </div>
+        <div class="filtre-vals" id="filterVals"></div>
+        <div class="filtre-resume" id="filterResume"></div>
+      </div>
+
+      <!-- Rapport qualité (lecture seule : ne modifie pas les fichiers produits) -->
+      <div class="qual">
+        <div class="qual-ctrl">
+          <label for="qualCol">🔍 جودة البيانات — عمود رمز مسار:</label>
+          <select id="qualCol"></select>
+          <button class="hr-apply" onclick="verifierQualite()">فحص</button>
+        </div>
+        <div class="qual-report" id="qualReport"></div>
+      </div>
+
+      <div class="fmt-preview">
+        <div class="fmt-header">تنسيقات الأعمدة — ستُطبَّق تلقائياً</div>
+        <div class="fmt-list" id="splitFmtList"></div>
+      </div>
+
+      <div class="prog-wrap" id="splitProgWrap">
+        <div class="prog-bar"><div class="prog-fill" id="splitProgFill"></div></div>
+        <div class="prog-txt" id="splitProgTxt"></div>
+      </div>
+      <div class="log" id="splitLog"></div>
+
+      <button class="btn btn-primary" id="splitBtn" onclick="splitFile()">
+        ✂️ تقسيم وتنزيل ZIP
+      </button>
+    </div>
+
+  </div><!-- /splitSection -->
+
+
+  <!-- ───────────── MODE MERGE ───────────── -->
+  <div class="section" id="mergeSection">
+
+    <!-- Zone de dépôt multiple -->
+    <div class="dropzone" id="mergeDrop" onclick="document.getElementById('mergeInput').click()">
+      <input type="file" id="mergeInput" accept=".xlsx,.xls" multiple>
+      <div class="dz-icon">📁</div>
+      <div class="dz-title">اختر ملفات Excel للتجميع</div>
+      <div class="dz-sub">اختر عدة ملفات دفعة واحدة — أو اسحبها هنا</div>
+    </div>
+
+    <!-- Liste et configuration de la fusion -->
+    <div class="card hidden" id="mergeConfigCard">
+      <span class="label">رأس الجدول — سطر البداية وعدد الأسطر (نفسه لكل الملفات)</span>
+      <div class="hr-ctrl hr-merge">
+        <input type="number" id="mHeaderRowInput" data-memo class="hr-input" value="1" min="1" max="200">
+        <label class="hr-lbl" for="mHeaderCountInput">عدد الأسطر</label>
+        <input type="number" id="mHeaderCountInput" data-memo class="hr-input" value="1" min="1" max="10">
+        <button class="hr-apply" onclick="appliquerEnTeteMerge()">↩ تطبيق</button>
+      </div>
+
+      <span class="label">الورقة المراد تجميعها</span>
+      <select id="mSheetSelect" class="m-sheet"></select>
+
+      <span class="label">الملفات المحددة</span>
+      <div class="file-list" id="mergeFileList"></div>
+
+      <div class="warn-box" id="mergeWarnBox"></div>
+
+      <div class="merge-stats">
+        <div class="stat">
+          <div class="stat-val" id="mstFiles">-</div>
+          <div class="stat-lbl">ملف</div>
+        </div>
+        <div class="stat">
+          <div class="stat-val" id="mstRows">-</div>
+          <div class="stat-lbl">إجمالي الصفوف</div>
+        </div>
+      </div>
+
+      <!-- Options de fusion (toutes désactivées par défaut) -->
+      <div class="options">
+        <label><input type="checkbox" id="optSource" data-memo> إضافة عمود «الملف المصدر» (اسم الملف الأصلي لكل صف)</label>
+        <label><input type="checkbox" id="optExtraCols" data-memo> إضافة الأعمدة غير الموجودة في الملف الأول في آخر الجدول</label>
+        <label><input type="checkbox" id="optDedup" data-memo> حذف الصفوف المكررة حسب العمود:
+          <select id="mDedupCol"></select></label>
+      </div>
+
+      <div class="fmt-preview" style="margin-top:1rem">
+        <div class="fmt-header">تنسيقات الأعمدة — مأخوذة من الملف الأول</div>
+        <div class="fmt-list" id="mergeFmtList"></div>
+      </div>
+
+      <div class="prog-wrap" id="mergeProgWrap">
+        <div class="prog-bar"><div class="prog-fill" id="mergeProgFill"></div></div>
+        <div class="prog-txt" id="mergeProgTxt"></div>
+      </div>
+      <div class="log" id="mergeLog"></div>
+
+      <button class="btn btn-green" id="mergeBtn" onclick="mergeFiles()">
+        🔗 تجميع وتنزيل XLSX
+      </button>
+    </div>
+
+  </div><!-- /mergeSection -->
+
+</div><!-- /container -->
+
+<footer>يعمل محلياً في المتصفح — لا يُرسَل أي بيان لخادم خارجي</footer>
+
+<!-- ── Logique applicative ── -->
+<script src="app.js"></script>
+
+</body>
+</html>

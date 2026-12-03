@@ -1,0 +1,17 @@
+{
+  "name": "أداة Excel — تقسيم وتجميع",
+  "short_name": "Xlsman",
+  "description": "تقسيم وتجميع ملفات Excel داخل الجهاز — لا يُرسَل أي بيان لخادم خارجي",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f0f4f8",
+  "theme_color": "#1F4E79",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
