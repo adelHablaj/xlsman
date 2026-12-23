@@ -211,6 +211,22 @@ select:focus { outline: 2px solid var(--blue-main); border-color: transparent; }
 .filtre-vals label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
 .filtre-resume { margin-top: .3rem; color: var(--blue-main); font-weight: 600; }
 
+/* ── Champs texte, correspondance des colonnes ── */
+.champ {
+  flex: 1; width: 100%; min-width: 180px; padding: 6px 10px;
+  border: 1px solid #cbd5e0; border-radius: 8px;
+  background: var(--bg-card); color: var(--text-primary);
+  font-family: inherit; font-size: .85rem;
+}
+textarea.champ { resize: vertical; margin-bottom: .5rem; }
+.aide { margin-top: .3rem; font-size: .76rem; color: var(--text-secondary); }
+.qual summary { cursor: pointer; font-size: .85rem; font-weight: 600; }
+.qual-report { max-height: 260px; overflow-y: auto; }
+.corr { margin-top: .75rem; padding: .6rem .75rem; border: 1px solid var(--blue-border); border-radius: var(--radius-sm); font-size: .82rem; }
+.corr label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: .4rem; }
+.corr-src { flex: 1; min-width: 120px; font-weight: 600; }
+.corr select { flex: 1; min-width: 140px; width: auto; padding: 4px 8px; font-size: .82rem; }
+
 /* ── Options (cases à cocher, désactivées par défaut) ── */
 .options {
   display: flex;

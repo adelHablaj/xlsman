@@ -14,8 +14,6 @@ const BIBLIOTHEQUES_CDN = {
              'sha512-r22gChDnGvBylk90+2e/ycr3RVrDi8DIOkIGNhJlKfuyQM4tIRAI062MaV8sfjQKYVGjOBaZBOA87z+IhZE9DA=='],
   JSZip   : ['https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',
              'sha512-XMVd28F1oH/O71fzwBnV7HucLxVwtxf26XV8P4wPk26EDxuGZ91N8bsOttmnomcCD3CS5ZMRL50H0GgOHvegtg=='],
-  ExcelJS : ['https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js',
-             'sha512-dlPw+ytv/6JyepmelABrgeYgHI0O+frEwgfnPdXDTOIZz+eDgfW07QXG02/O8COfivBdGNINy+Vex+lYmJ5rxw=='],
 };
 Object.entries(BIBLIOTHEQUES_CDN).forEach(([globale, [src, integrity]]) => {
   if (window[globale]) return;
@@ -34,25 +32,35 @@ let activeSheetName = '';    // Nom de la feuille sélectionnée
 let fileName       = '';     // Nom du fichier sans extension
 let headerRowIndex = 0;      // Index 0-based de la 1re ligne d'en-tête
 let headerRowCount = 1;      // Nombre de lignes d'en-tête
-let splitBuffer    = null;   // Contenu du fichier d'origine (.xlsx uniquement) : gabarit ExcelJS
+let splitBuffer    = null;   // Contenu du fichier d'origine : gabarit (template.js)
 
 /* ────────────────────────────────
    ÉTAT GLOBAL — Merge
 ──────────────────────────────── */
 let mergeQueue       = [];
-// Chaque élément : { name, ws, sheetName, buffer (.xlsx sinon null), sheetData, headers, colFormats }
+// Chaque élément : { name, size, lastModified, sheets, sheetNames, ws, sheetName, buffer, sheetData, headers, entetes, colFormats }
+// entetes : noms écrits dans le fichier ; headers : les mêmes après correspondance des colonnes
+let mergeModele      = null; // Fichier de la file servant de modèle, MODELE_CHARGE, ou null (le 1er)
 let mergeHeaderStart = 0;    // Index 0-based de la 1re ligne d'en-tête (identique pour tous les fichiers)
 let mergeHeaderCount = 1;    // Nombre de lignes d'en-tête
+const mergeCorr      = new Map();   // Correspondance confirmée : colonne d'un fichier → colonne du modèle
+
+/* ────────────────────────────────
+   ÉTAT GLOBAL — Modèle envoyé à part (commun aux deux modes)
+──────────────────────────────── */
+const MODELE_CHARGE = 'charge';
+let modeleCharge = null;     // { name, buffer, wb }
+let splitModele  = null;     // Tableau du modèle utilisé par le découpage (null : fichier d'origine)
+let splitBloque  = false;    // Modèle inutilisable, ou colonnes qui seraient perdues
+let splitRenoms  = [];       // Noms des colonnes du fichier après correspondance avec le modèle
+const splitCorr  = new Map();
 
 /* ════════════════════════════════
    MODE SWITCHER
 ════════════════════════════════ */
 function switchMode(mode) {
-  document.querySelectorAll('.mode-btn').forEach((b, i) =>
-    b.classList.toggle('active', (i === 0 && mode === 'split') || (i === 1 && mode === 'merge'))
-  );
-  document.getElementById('splitSection').classList.toggle('active', mode === 'split');
-  document.getElementById('mergeSection').classList.toggle('active', mode === 'merge');
+  document.querySelectorAll('.mode-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+  ['split', 'merge', 'tools'].forEach(m => document.getElementById(`${m}Section`).classList.toggle('active', m === mode));
 }
 
 /* ════════════════════════════════
@@ -146,65 +154,96 @@ function renderFmtList(listEl, hdrs, fmts) {
 }
 
 /**
- * Appliquer le style standard à une feuille de sortie.
- * - En-tête bleu (#1F4E79) + texte blanc + gras
- * - Lignes paires : fond bleu clair (#DEEAF1)
- * - Toutes les cellules : Arial 10, centré
- * - Formats numériques / pourcentages restaurés
- * - Filtre automatique + largeur de colonnes
- * @param {object} ws - Feuille SheetJS (modifiée en place)
- * @param {string[]} hdrs
- * @param {{ [colIndex]: string }} fmts
- */
-function styleSheet(ws, hdrs, fmts) {
-  const range = XLSX.utils.decode_range(ws['!ref']);
-
-  // En-tête (ligne 0)
-  for (let C = range.s.c; C <= range.e.c; C++) {
-    const addr = XLSX.utils.encode_cell({ r: 0, c: C });
-    if (ws[addr]) {
-      ws[addr].s = {
-        font      : { bold: true, color: { rgb: 'FFFFFF' }, name: 'Arial', sz: 10 },
-        fill      : { patternType: 'solid', fgColor: { rgb: '1F4E79' } },
-        alignment : { horizontal: 'center', vertical: 'center', wrapText: true },
-      };
-    }
-  }
-
-  // Lignes de données
-  for (let R = 1; R <= range.e.r; R++) {
-    const isAlt = (R % 2 === 0);
-    for (let C = range.s.c; C <= range.e.c; C++) {
-      const addr = XLSX.utils.encode_cell({ r: R, c: C });
-      const fmt  = fmts[C - range.s.c];
-      if (!ws[addr]) {
-        if (fmt || isAlt) ws[addr] = { t: 'n', v: 0 };
-        else continue;
-      }
-      ws[addr].s = {};
-      if (fmt) {
-        ws[addr].z = fmt;
-        if ((detectType(fmt) === 'pct' || detectType(fmt) === 'num') && ws[addr].t === 's') {
-          const n = parseFloat(ws[addr].v);
-          if (!isNaN(n)) { ws[addr].t = 'n'; ws[addr].v = n; }
-        }
-      }
-      if (isAlt) ws[addr].s.fill = { patternType: 'solid', fgColor: { rgb: 'DEEAF1' } };
-      ws[addr].s.font      = { name: 'Arial', sz: 10 };
-      ws[addr].s.alignment = { horizontal: 'center', vertical: 'center' };
-    }
-  }
-
-  ws['!cols']       = hdrs.map(() => ({ wch: 22 }));
-  ws['!autofilter'] = { ref: ws['!ref'] };
-}
-
-/**
  * Prévenir l'utilisateur qu'un fichier n'a pas pu être lu (corrompu, protégé, non Excel).
  * @param {string} nom - Nom du fichier
  */
 function alertFichierInvalide(nom) {
   alert(`❌ ${nom}\nتعذّرت قراءة الملف — تأكد أنه ملف Excel سليم وغير محمي بكلمة مرور`);
+}
+
+/** Ajouter une ligne en tête d'un journal. */
+function ajouterLog(boite, texte) {
+  boite.prepend(Object.assign(document.createElement('div'), { className: 'log-item', textContent: texte }));
+}
+
+/** Signaler les colonnes dont la formule n'a pas pu suivre les lignes. */
+function logFormules(boite, gabarit) {
+  if (gabarit.lost.size) ajouterLog(boite, `⚠️ صيغ تعتمد على أسطر أو أوراق أخرى، احتُفظ بقيمها فقط — الأعمدة: ${[...gabarit.lost].join('، ')}`);
+}
+
+/** Lignes de texte dans une boîte (jamais interprétées comme du HTML). */
+function afficherLignes(boite, textes) {
+  boite.replaceChildren(...textes.map(t => Object.assign(document.createElement('div'), { textContent: t })));
+}
+
+/** Remplacer les options d'une liste de colonnes en gardant le choix s'il existe encore. */
+function remplirColonnes(id, cols, vide) {
+  const sel = document.getElementById(id), avant = sel.value;
+  sel.replaceChildren(...(vide === undefined ? [] : [new Option(vide, '')]), ...cols.map(h => new Option(h, h)));
+  if (cols.includes(avant)) sel.value = avant;
+  return sel;
+}
+
+/** Télécharger un contenu produit dans la page. */
+function telecharger(contenu, nom, type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
+  const a = Object.assign(document.createElement('a'), {
+    href     : URL.createObjectURL(contenu instanceof Blob ? contenu : new Blob([contenu], { type })),
+    download : nom,
+  });
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+/**
+ * Classeur simple, de droite à gauche.
+ * @param {{ nom: string, aoa: any[][] }[]} feuilles
+ */
+function classeurSimple(feuilles) {
+  const wb = XLSX.utils.book_new();
+  wb.Workbook = { Views: [{ RTL: true }] };
+  feuilles.forEach(({ nom, aoa }) => {
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws['!cols'] = aoa[0].map(() => ({ wch: 22 }));
+    XLSX.utils.book_append_sheet(wb, ws, nom);
+  });
+  return XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+}
+
+/* ── Tri ── */
+const ordreTexte = new Intl.Collator('ar', { numeric: true, sensitivity: 'base' });
+
+/**
+ * Trier des éléments selon une ou deux colonnes : nombres et dates, puis textes ; cases vides toujours à la fin.
+ * @param {any[]} liste
+ * @param {string} prefixe - Champs de l'écran : '' (découpage) ou 'm' (fusion)
+ * @param {(e: any) => object} ligne - Ligne de données d'un élément
+ */
+function trier(liste, prefixe = '', ligne = e => e) {
+  const id   = n => document.getElementById(prefixe ? `m${n}` : n[0].toLowerCase() + n.slice(1)).value;
+  const cols = [id('TriCol'), id('TriCol2')].filter(Boolean);
+  if (!cols.length) return liste;
+  const sens = id('TriSens') === 'desc' ? -1 : 1;
+  const cle  = v => {
+    if (v instanceof Date) return +v;
+    const t = String(v ?? '').trim(), n = Number(t.replace(',', '.'));
+    return t === '' ? null : Number.isNaN(n) ? t : n;
+  };
+  const comparer = (x, y) => {
+    if (x === null || y === null) return (x === null) - (y === null);
+    const nx = typeof x === 'number', ny = typeof y === 'number';
+    return sens * (nx && ny ? x - y : nx !== ny ? ny - nx : ordreTexte.compare(x, y));
+  };
+  return liste.map(e => [e, cols.map(c => cle(ligne(e)[c]))])
+    .sort(([, x], [, y]) => comparer(x[0], y[0]) || (cols.length > 1 ? comparer(x[1], y[1]) : 0))
+    .map(([e]) => e);
+}
+
+/** Dire si la mise en forme d'origine a pu être reprise. */
+function logGabarit(boite, gabarit) {
+  ajouterLog(boite, gabarit.converted
+    ? '⚠️ الملف ليس بصيغة xlsx — لا يمكن الحفاظ على تنسيقه الأصلي'
+    : '📐 القالب: تنسيق الملف الأصلي محفوظ');
+  if (gabarit.unfiltered) ajouterLog(boite, '🧹 أُزيلت التصفية من الملف وأُظهرت الصفوف المخفية بها');
 }
 
 /**
@@ -256,10 +295,10 @@ function lireEntetes(sheet, debut, nb) {
 /**
  * Lire un tableau sous un en-tête configurable.
  * Chaque ligne porte __rowNum__ (propriété non énumérable de SheetJS) : index réel de la ligne source.
+ * @param {string[]} [hdrs] - Noms à donner aux colonnes (par défaut : ceux de l'en-tête)
  * @returns {{ headers: string[], sheetData: object[], colFormats: object }}
  */
-function lireTableau(sheet, debut, nb) {
-  const hdrs = lireEntetes(sheet, debut, nb);
+function lireTableau(sheet, debut, nb, hdrs = lireEntetes(sheet, debut, nb)) {
   return {
     headers    : hdrs,
     sheetData  : XLSX.utils.sheet_to_json(sheet, { header: hdrs, range: debut + nb, defval: '' }),
@@ -268,78 +307,279 @@ function lireTableau(sheet, debut, nb) {
 }
 
 /* ════════════════════════════════
-   GABARIT — le fichier d'origine sert de modèle (ExcelJS)
-   Limites : .xlsx/.xlsm uniquement (sinon mise en forme par défaut via SheetJS) ;
-   graphiques et tableaux croisés non conservés ; formules des lignes de données → valeurs.
+   CORRESPONDANCE DES COLONNES
+   Propose, l'utilisateur confirme : rien n'est renommé sans son accord.
 ════════════════════════════════ */
 
-/** @param {string} nom @returns {boolean} true si le fichier peut servir de gabarit */
-function estXlsx(nom) {
-  return /\.xls[xm]$/i.test(nom);
+/** Clé de comparaison large : comme cleNormalisee, sans accents ni ponctuation, chiffres arabes unifiés. */
+function cleLarge(s) {
+  return cleNormalisee(String(s).normalize('NFKD').replace(/\p{M}/gu, '')
+    .replace(/[٠-٩]/g, d => d.charCodeAt(0) - 0x660)
+    .replace(/[^\p{L}\p{N}]+/gu, ' '));
+}
+
+// Noms équivalents rencontrés dans les listes scolaires (français / arabe)
+const SYNONYMES = [
+  ['nom', 'nom complet', 'nom et prenom', 'nom prenom', 'الاسم', 'الاسم الكامل', 'الاسم والنسب', 'اسم التلميذ'],
+  ['prenom', 'الاسم الشخصي'],
+  ['nom de famille', 'النسب', 'الاسم العائلي'],
+  ['ecole', 'etablissement', 'nom etablissement', 'المؤسسة', 'اسم المؤسسة', 'المدرسة', 'اسم المدرسة'],
+  ['massar', 'code massar', 'مسار', 'رمز مسار', 'رقم مسار', 'رقم التلميذ'],
+  ['naissance', 'date naissance', 'date de naissance', 'تاريخ الازدياد', 'تاريخ الميلاد'],
+  ['tel', 'telephone', 'gsm', 'الهاتف', 'رقم الهاتف'],
+  ['note', 'النقطة'], ['moyenne', 'المعدل'], ['classe', 'القسم'], ['niveau', 'المستوى'],
+  ['sexe', 'genre', 'النوع', 'الجنس'], ['commune', 'الجماعة'], ['adresse', 'العنوان'],
+].map(l => l.map(cleLarge));
+
+/** Même clé pour deux noms de colonnes équivalents. */
+function cleColonne(nom) {
+  const k = cleLarge(nom), i = SYNONYMES.findIndex(l => l.includes(k));
+  return i < 0 ? k : `#${i}`;
+}
+
+/** Ressemblance de deux noms de colonnes, de 0 à 1. */
+function ressemblance(a, b) {
+  const x = cleLarge(a), y = cleLarge(b);
+  if (!x || !y) return 0;
+  if (x === y) return 1;
+  if (cleColonne(a) === cleColonne(b)) return 0.95;
+  const paires = s => new Set([...s].slice(1).map((c, i) => [...s][i] + c));
+  const px = paires(x), py = paires(y);
+  const dice = 2 * [...px].filter(p => py.has(p)).length / (px.size + py.size || 1);
+  const [court, long] = x.length < y.length ? [x, y] : [y, x];
+  return Math.max(dice, court.length > 2 && ` ${long} `.includes(` ${court} `) ? 0.7 : 0);
+}
+
+/** Colonne la plus ressemblante, ou '' si aucune ne l'est assez. */
+function suggererColonne(nom, cibles) {
+  const [score, cible] = cibles.map(c => [ressemblance(nom, c), c]).sort((a, b) => b[0] - a[0])[0] || [0, ''];
+  return score >= 0.7 ? cible : '';
+}
+
+/** Appliquer les correspondances confirmées aux colonnes d'un fichier, sans jamais créer deux fois le même nom. */
+function renommer(entetes, cibles, corr) {
+  const pris = new Set(entetes);
+  return entetes.map(h => {
+    const c = corr.get(h);
+    if (!c || cibles.includes(h) || !cibles.includes(c) || pris.has(c)) return h;
+    pris.add(c);
+    return c;
+  });
 }
 
 /**
- * Charger le fichier d'origine et ne garder que la feuille utile :
- * aucune donnée des autres feuilles ne doit se retrouver dans les fichiers produits.
- * @returns {Promise<{ wb: object, ws: object }>}
+ * Afficher les colonnes à faire correspondre.
+ * @param {Map<string, string[]>} sources - Colonne du fichier → colonnes du modèle encore libres
+ * @param {string[]} cibles - Colonnes du modèle
+ * @param {Map<string, string>} corr - Correspondances confirmées, mises à jour
+ * @param {Function} appliquer - Appelée après confirmation
  */
-async function chargerGabarit(buffer, nomFeuille) {
-  const wb = new ExcelJS.Workbook();
-  await wb.xlsx.load(buffer);
-  wb.worksheets.filter(w => w.name !== nomFeuille).forEach(w => wb.removeWorksheet(w.id));
-  // Noms définis vers les feuilles retirées : Excel signalerait le fichier comme endommagé
-  wb.definedNames.model = wb.definedNames.model.filter(d =>
-    d.ranges.every(r => r.replace(/'/g, '').startsWith(nomFeuille + '!')));
-  return { wb, ws: wb.getWorksheet(nomFeuille) };
+function renderCorrespondances(box, sources, cibles, corr, appliquer) {
+  box.classList.toggle('hidden', !sources.size);
+  if (!sources.size) { box.replaceChildren(); return; }
+  const choix = [...sources].map(([src, libres]) => {
+    const sel = document.createElement('select');
+    sel.append(new Option('— بدون مطابقة —', ''), ...cibles.map(c => new Option(c, c)));
+    const confirmee = corr.has(src) && (corr.get(src) === '' || cibles.includes(corr.get(src)));
+    sel.value = confirmee ? corr.get(src) : suggererColonne(src, libres);
+    const lab = document.createElement('label');
+    lab.append(span('corr-src', `${confirmee ? '✅' : '❔'} ${src}`), ' ← ', sel);
+    return { src, sel, lab };
+  });
+  const btn = Object.assign(document.createElement('button'), { className: 'hr-apply', textContent: '✓ تأكيد المطابقة' });
+  btn.addEventListener('click', () => {
+    choix.forEach(({ src, sel }) => corr.set(src, sel.value));
+    appliquer();
+  });
+  box.replaceChildren(span('label', 'مطابقة الأعمدة — عمود الملف ← عمود النموذج (تحقق ثم أكّد)'), ...choix.map(c => c.lab), btn);
 }
 
-/** Une formule déplacée pointerait vers d'autres lignes : on garde sa valeur calculée. */
-function sansFormule(v) {
-  return v && typeof v === 'object' && ('formula' in v || 'sharedFormula' in v) ? (v.result ?? null) : v;
+/* ════════════════════════════════
+   MODÈLE — fichier d'origine ou fichier envoyé à part
+   Il fournit titres, colonnes et mise en forme ; ses propres données ne sont jamais reprises
+   (sauf à la fusion, quand le modèle est aussi un des fichiers à fusionner).
+════════════════════════════════ */
+
+/** Lire le modèle envoyé, puis appeler `ensuite`. */
+function chargerModele(input, ensuite) {
+  const file = input.files[0];
+  input.value = '';   // permettre de renvoyer le même fichier après modification
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onerror = () => alertFichierInvalide(file.name);
+  reader.onload = e => {
+    try {
+      const wb = XLSX.read(e.target.result, { type: 'array', cellNF: true, cellStyles: true, xlfn: true });
+      modeleCharge = { name: file.name, buffer: e.target.result, wb };
+    } catch (err) {
+      console.error(err);
+      alertFichierInvalide(file.name);
+      return;
+    }
+    ensuite();
+    // Le modèle est commun aux deux modes : actualiser les deux écrans
+    if (workbook) { majModeleSplit(); updateUniq(); }
+    if (mergeQueue.length) renderMergeList();
+  };
+  reader.readAsArrayBuffer(file);
 }
 
 /**
- * Convertir une valeur SheetJS pour ExcelJS.
- * SheetJS donne les dates en heure locale, ExcelJS les écrit en UTC : sans correction,
- * une date du Maroc (UTC+1) reculerait d'un jour.
+ * Trouver dans le modèle envoyé la feuille et les lignes d'en-tête qui correspondent le mieux aux données.
+ * @param {string[]} noms - Colonnes des données
+ * @param {number} nb     - Nombre de lignes d'en-tête des données (essayé en premier)
+ * @returns {object|null} Tableau du modèle, ou null si aucune colonne ne correspond
  */
-function valeurPourExcelJS(v) {
-  if (v === '') return null;
-  if (v instanceof Date) {
-    return new Date(Date.UTC(v.getFullYear(), v.getMonth(), v.getDate(), v.getHours(), v.getMinutes(), v.getSeconds()));
+function tableauModele(noms, nb) {
+  const cherches = new Set(noms.filter(n => !/^عمود [A-Z]+$/.test(n)).map(cleColonne));   // sauf les noms donnés aux colonnes sans titre
+  let choix = null, meilleur = 0;
+  modeleCharge.wb.SheetNames.forEach(sheetName => {
+    const ws = modeleCharge.wb.Sheets[sheetName];
+    if (!ws || !ws['!ref']) return;
+    const fin = Math.min(XLSX.utils.decode_range(ws['!ref']).e.r, 49);
+    for (const n of new Set([nb, 1, 2, 3])) {
+      for (let debut = 0; debut + n - 1 <= fin; debut++) {
+        const score = lireEntetes(ws, debut, n).filter(h => cherches.has(cleColonne(h))).length;
+        if (score > meilleur) { meilleur = score; choix = { sheetName, ws, debut, nb: n }; }
+      }
+    }
+  });
+  return choix && { ...choix, name: modeleCharge.name, buffer: modeleCharge.buffer, ...lireTableau(choix.ws, choix.debut, choix.nb) };
+}
+
+/** Colonnes non vides des données que le modèle n'a pas. */
+function colonnesPerdues(hdrs, rows, modele) {
+  return hdrs.filter(h => !modele.headers.includes(h) && rows.some(r => r[h] !== ''));
+}
+
+/** Texte décrivant où le tableau a été trouvé dans le modèle. */
+function descriptionModele(m) {
+  return `📄 ${m.name} — الورقة «${m.sheetName}»، رأس الجدول في السطر ${m.debut + 1}${m.nb > 1 ? `–${m.debut + m.nb}` : ''}`;
+}
+const MODELE_INTROUVABLE = '❌ لم يُعثر في النموذج على أي عمود من أعمدة الملف';
+
+/** Découpage : relire le choix du modèle et vérifier ses colonnes. */
+function majModeleSplit() {
+  const sel    = document.getElementById('splitModelSelect');
+  const choisi = sel.value;
+  sel.replaceChildren(new Option('— الملف الأصلي —', ''), ...(modeleCharge ? [new Option(modeleCharge.name, MODELE_CHARGE)] : []));
+  sel.value = modeleCharge ? choisi : '';
+  const infos = [];
+  splitModele = null;
+  splitBloque = false;
+  splitRenoms = headers;
+  let aRelier = new Map();
+  if (sel.value) {
+    splitModele = tableauModele(headers, headerRowCount);
+    if (!splitModele) {
+      infos.push(MODELE_INTROUVABLE);
+      splitBloque = true;
+    } else {
+      infos.push(descriptionModele(splitModele));
+      const cibles = splitModele.headers;
+      splitRenoms  = renommer(headers, cibles, splitCorr);
+      aRelier = new Map(colonnesPerdues(headers, sheetData, splitModele).map(h => [h, cibles.filter(c => !headers.includes(c))]));
+      const perdues = colonnesPerduesSplit();
+      if (perdues.length) {
+        splitBloque = !document.getElementById('optSplitExtra').checked;
+        infos.push(splitBloque
+          ? `❌ أعمدة غير موجودة في النموذج: ${perdues.join('، ')} — فعّل خيار إضافة الأعمدة أو غيّر النموذج`
+          : `⚠️ أعمدة إضافية ستُضاف في آخر الجدول: ${perdues.join('، ')}`);
+      }
+    }
   }
-  return v;
+  document.getElementById('splitExtraLbl').classList.toggle('hidden', !sel.value);
+  afficherLignes(document.getElementById('splitModelInfo'), infos);
+  renderCorrespondances(document.getElementById('splitCorr'), aRelier, splitModele ? splitModele.headers : [], splitCorr,
+    () => { majModeleSplit(); updateUniq(); });
 }
 
-/**
- * Supprimer les lignes à partir de `suivante` (1-based) et ajuster le filtre automatique d'origine.
- * @param {object} ws - Feuille ExcelJS
- * @param {number} suivante - 1re ligne après les données conservées
- */
-function finaliserGabarit(ws, suivante, derniereCol) {
-  // shortcut: ExcelJS 4.4.0 spliceRows ne supprime pas les lignes de fin ; on tronque son tableau interne. À revoir si ExcelJS change de version.
-  ws._rows.length = Math.min(ws._rows.length, suivante - 1);
-  // Filtre d'origine : arrêté à la dernière ligne, élargi si des colonnes ont été ajoutées (derniereCol, 1-based)
-  if (typeof ws.autoFilter === 'string') {
-    ws.autoFilter = ws.autoFilter.replace(/([A-Z]+)(\d+)$/, (_, col) =>
-      (derniereCol ? XLSX.utils.encode_col(derniereCol - 1) : col) + (suivante - 1));
-  }
+/** Colonnes non vides du fichier découpé que le modèle n'a pas, après correspondance. */
+function colonnesPerduesSplit() {
+  return colonnesPerdues(headers.filter((h, i) => splitRenoms[i] === h), sheetData, splitModele);
 }
+['splitModelSelect', 'optSplitExtra'].forEach(id => document.getElementById(id).addEventListener('change', () => { majModeleSplit(); updateUniq(); }));
+document.getElementById('splitModelInput').addEventListener('change', e => chargerModele(e.target, () => {
+  majModeleSplit();
+  document.getElementById('splitModelSelect').value = MODELE_CHARGE;
+}));
+
+/** Fusion : tableau servant de modèle (null si le modèle envoyé ne correspond pas). */
+function modeleFusion() {
+  if (mergeModele === MODELE_CHARGE) return tableauModele([...new Set(mergeQueue.flatMap(it => it.entetes))], mergeHeaderCount);
+  const item = mergeQueue.includes(mergeModele) ? mergeModele : mergeQueue[0];
+  return Object.assign(item, { debut: mergeHeaderStart, nb: mergeHeaderCount });
+}
+document.getElementById('mergeModelSelect').addEventListener('change', e => {
+  mergeModele = e.target.value === MODELE_CHARGE ? MODELE_CHARGE : mergeQueue[+e.target.value];
+  renderMergeList();
+});
+document.getElementById('mergeModelInput').addEventListener('change', e => chargerModele(e.target, () => {
+  mergeModele = MODELE_CHARGE;
+  renderMergeList();
+}));
 
 /**
- * Copier une ligne ExcelJS d'une feuille à une autre (valeurs sans formule, styles, hauteur, masquage).
- * @param {number} nbCol - nombre de colonnes, calculé UNE fois par l'appelant :
- *   ws.columnCount parcourt toute la feuille à chaque lecture (≈ 2 s par groupe sur 20 000 lignes).
+ * Ouvrir un modèle et préparer l'écriture de lignes à sa mise en forme.
+ * @param {object} modele - { buffer, sheetName, ws, headers, sheetData, debut, nb }
+ * @param {string[]} colonnes - Colonnes du modèle, puis colonnes ajoutées
+ * @returns {Promise<{ gabarit: object, ecrire: Function, colonne: Function }>}
+ *   ecrire(i, cellule, origine) : i = rang de la ligne ; cellule(nom) = cellule SheetJS ;
+ *   origine = index d'une ligne du modèle à garder telle quelle (seules les colonnes ajoutées sont écrites) ;
+ *   colonne(nom) = index de la colonne dans la feuille
  */
-function copierLigne(wsSrc, src, wsDst, dst, nbCol) {
-  const s = wsSrc.getRow(src), d = wsDst.getRow(dst);
-  d.height = s.height;
-  d.hidden = s.hidden;
-  for (let c = 1; c <= nbCol; c++) {
-    const cs = s.getCell(c), cd = d.getCell(c);
-    cd.value = sansFormule(cs.value);
-    cd.style = cs.style;
-  }
+async function ouvrirModele(modele, colonnes, logBox) {
+  const nRef        = modele.headers.length;
+  const c0          = XLSX.utils.decode_range(modele.ws['!ref'] || 'A1').s.c;
+  const derniereCol = c0 + nRef - 1;
+  const finEntete   = modele.debut + modele.nb - 1;
+  const donnees     = modele.sheetData.map(r => r.__rowNum__);
+  const gabarit     = await openTemplate(modele.buffer, modele.sheetName, finEntete, donnees.length ? donnees[donnees.length - 1] : finEntete);
+  logGabarit(logBox, gabarit);
+  addColumns(gabarit, derniereCol, colonnes.slice(nRef));
+
+  // Lignes de style : celles du modèle, sinon ses lignes vides déjà mises en forme.
+  // On alterne la 2e et la 3e (bandes de couleur) : la 1re et la dernière ont souvent des bordures particulières.
+  const sources = donnees.length ? donnees : [...gabarit.rows.keys()].slice(0, 2);
+  const styles  = (sources.length > 3 ? [sources[2], sources[1]] : sources).map(n => blankRow(gabarit, gabarit.rows.get(n)));
+
+  // Formules du modèle à recopier (la 1re utilisable de chaque colonne)
+  const formules = new Map();
+  modele.headers.forEach((h, k) => {
+    const trouvees = sources.slice(0, 20)
+      .map(de => ({ de, ...modele.ws[XLSX.utils.encode_cell({ r: de, c: c0 + k })] })).filter(c => c.f);
+    const bonne = trouvees.find(({ f, F, de }) => !F && moveFormula(gabarit, f, de, de) !== null);
+    if (bonne) formules.set(k, bonne);
+    else if (trouvees.length) gabarit.lost.add(XLSX.utils.encode_col(c0 + k));
+  });
+
+  const ecrire  = (i, cellule, origine) => {
+    const garder = origine !== undefined, vers = finEntete + 1 + i;
+    const ligne  = garder ? gabarit.rows.get(origine) : blankRow(gabarit, styles[i % styles.length]);
+    colonnes.forEach((h, k) => {
+      const ajoutee = k >= nRef;
+      if (garder && !ajoutee) return;
+      const src = cellule(h);
+      putCell(gabarit, ligne, c0 + k, src, ajoutee ? derniereCol : undefined);
+      // Une valeur saisie dans les données n'est jamais remplacée par une formule
+      if (formules.has(k) && (!celluleRemplie(src) || src.f)) {
+        putFormula(gabarit, ligne, c0 + k, formules.get(k).f, formules.get(k).de, vers);
+      }
+    });
+    if (garder) keepFormulas(gabarit, modele.ws, ligne, origine, vers);
+    return ligne;
+  };
+  return { gabarit, ecrire, colonne: h => c0 + colonnes.indexOf(h) };
+}
+
+/** La cellule SheetJS contient-elle autre chose que des espaces ? */
+const celluleRemplie = c => !!c && String(c.v ?? '').trim() !== '';
+
+/** Accès aux cellules d'un tableau par nom de colonne : (ligne, nom) → cellule SheetJS. */
+function lecteurCellules(ws, hdrs) {
+  const debut = XLSX.utils.decode_range(ws['!ref'] || 'A1').s.c;
+  const cols  = new Map(hdrs.map((h, k) => [h, debut + k]));
+  return (row, h) => (cols.has(h) ? ws[XLSX.utils.encode_cell({ r: row.__rowNum__, c: cols.get(h) })] : null);
 }
 
 /* ════════════════════════════════
@@ -362,8 +602,8 @@ function handleSplitFile(file) {
   reader.onerror = () => alertFichierInvalide(file.name);
   reader.onload = e => {
     try {
-      workbook    = XLSX.read(e.target.result, { type: 'array', cellDates: true, cellNF: true, cellStyles: true });
-      splitBuffer = estXlsx(file.name) ? e.target.result : null;
+      workbook    = XLSX.read(e.target.result, { type: 'array', cellDates: true, cellNF: true, cellStyles: true, xlfn: true });
+      splitBuffer = e.target.result;
       document.getElementById('splitDzTitle').textContent = file.name;
       document.getElementById('splitDzSub').textContent   = (file.size / 1024).toFixed(0) + ' KB — انقر لتغيير';
 
@@ -425,7 +665,10 @@ function selectSheet(name) {
   sel2.replaceChildren(new Option('— لا شيء —', ''), ...headers.map(h => new Option(h, h)));
   sel2.onchange = updateUniq;
 
+  ['triCol', 'triCol2'].forEach(id => remplirColonnes(id, headers, '— بدون —').onchange = updateUniq);
+
   document.getElementById('stCols').textContent  = headers.length;
+  majModeleSplit();
   remplirFiltre();   // appelle updateUniq (compteurs + état du bouton)
   renderFmtList(document.getElementById('splitFmtList'), headers, colFormats);
   renderHeaderPreview();
@@ -443,34 +686,33 @@ function selectSheet(name) {
  * Afficher un aperçu du contenu de la ligne d'en-tête sélectionnée.
  * Montre les 4 premières valeurs de la ligne pour aider l'utilisateur à vérifier.
  */
-function renderHeaderPreview() {
-  const el = document.getElementById('hrPreview');
-  if (!sourceSheet || !headers.length) {
+function renderHeaderPreview(el = document.getElementById('hrPreview'), hdrs = headers, debut = headerRowIndex, nb = headerRowCount) {
+  if (!hdrs.length) {
     el.replaceChildren(span('pr-empty', 'لا توجد بيانات'));
     return;
   }
-  const lignes = headerRowCount > 1
-    ? `الأسطر ${headerRowIndex + 1}–${headerRowIndex + headerRowCount}`
-    : `السطر ${headerRowIndex + 1}`;
+  const lignes = nb > 1 ? `الأسطر ${debut + 1}–${debut + nb}` : `السطر ${debut + 1}`;
   // Afficher les 4 premiers noms de colonnes détectés
   const parts = [span('pr-label', `${lignes} ←`), ' '];
-  headers.slice(0, 4).forEach((h, i) => {
+  hdrs.slice(0, 4).forEach((h, i) => {
     if (i) parts.push(span('pr-label', ' | '));
     parts.push(span('pr-val', h));
   });
-  if (headers.length > 4) parts.push(span('pr-label', `... +${headers.length - 4} عمود`));
+  if (hdrs.length > 4) parts.push(span('pr-label', `... +${hdrs.length - 4} عمود`));
   el.replaceChildren(...parts);
 }
 
 /**
- * Texte lisible d'une valeur de cellule (dates au format jj/mm/aaaa).
+ * Texte lisible d'une valeur de cellule (dates au format jj/mm/aaaa, suivies de l'heure s'il y en a une).
  * @param {*} v
  * @returns {string}
  */
 function texteCellule(v) {
   if (v instanceof Date) {
     const p = n => String(n).padStart(2, '0');
-    return `${p(v.getDate())}/${p(v.getMonth() + 1)}/${v.getFullYear()}`;
+    const d = new Date(Math.round(v / 60000) * 60000);   // SheetJS peut décaler une date de quelques secondes
+    const heure = d.getHours() || d.getMinutes() ? ` ${p(d.getHours())}:${p(d.getMinutes())}` : '';
+    return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear()}${heure}`;
   }
   return String(v ?? '');
 }
@@ -533,164 +775,48 @@ const tailleParLignes = () => Math.max(1, parseInt(document.getElementById('chun
  */
 function updateUniq() {
   const n = lignesFiltrees().length, t = sheetData.length;
+  const groupes = construireGroupes();
   document.getElementById('stRows').textContent = n === t ? t.toLocaleString() : `${n.toLocaleString()} / ${t.toLocaleString()}`;
-  document.getElementById('stUniq').textContent = Object.keys(construireGroupes()).length;
+  document.getElementById('stUniq').textContent = Object.keys(groupes).length;
   document.getElementById('chunkLbl').classList.toggle('hidden', !modeParLignes());
   renderSimilaires();
+  const unSeul = document.getElementById('optOneBook').checked;
+  const { noms, erreurs } = nomsFichiers(groupes);
+  document.getElementById('nameLbl').classList.toggle('hidden', unSeul);
+  document.getElementById('namePreview').textContent = unSeul || !noms.length ? ''
+    : erreurs.length ? `❌ ${erreurs.join(' · ')}` : `📄 ${noms[0]}.xlsx`;
   const btn = document.getElementById('splitBtn');
-  btn.disabled    = !n;
+  btn.disabled    = !n || splitBloque || (!unSeul && erreurs.length > 0);
   btn.textContent = n ? '✂️ تقسيم وتنزيل ZIP' : '⛔ لا توجد بيانات تحت رأس الجدول';
 }
-['optUnifier', 'splitMode', 'chunkSize'].forEach(id => document.getElementById(id).addEventListener('change', updateUniq));
-
-/* ════════════════════════════════
-   SPLIT — Helpers de construction de feuille
-════════════════════════════════ */
 
 /**
- * Copie profonde d'un objet cellule SheetJS.
- * @param {object} cell
- * @returns {object}
+ * Noms des fichiers produits, d'après le modèle de nom saisi (vide : nom du groupe).
+ * Entre accolades : المجموعة (groupe), الرقم (numéro), الملف (fichier d'origine) ou le nom d'une colonne,
+ * à condition que cette colonne n'ait qu'une valeur dans chaque fichier.
+ * @returns {{ noms: string[], erreurs: string[] }} noms sans extension, dans l'ordre des groupes
  */
-function deepCopyCell(cell) {
-  return JSON.parse(JSON.stringify(cell));
-}
-
-/**
- * Split (.xlsx) — produire le fichier d'un groupe en prenant le fichier d'origine comme gabarit.
- * Titres et lignes d'en-tête restent intacts ; les lignes du groupe remontent sous l'en-tête
- * avec leur propre mise en forme ; toutes les autres lignes et feuilles sont supprimées.
- * @param {Array} groupRows - Lignes du groupe (chacune avec __rowNum__)
- * @returns {Promise<ArrayBuffer>}
- */
-async function buildGroupFromTemplate(groupRows, prep) {
-  const { wb } = await remplirGroupe(groupRows, prep);
-  return wb.xlsx.writeBuffer();
-}
-
-/**
- * F15 : préparer le gabarit UNE fois pour tout le découpage (au lieu de recharger le fichier
- * complet pour chaque groupe) :
- *  - srcWs     : feuille d'origine, d'où sont copiées les lignes ;
- *  - squelette : même fichier sans aucune ligne de données (titres, en-tête, mise en forme), léger à recharger.
- * @returns {Promise<{ srcWs: object, nbCol: number, squelette: ArrayBuffer }>}
- */
-async function preparerGabarit() {
-  const source = await chargerGabarit(splitBuffer, activeSheetName);
-  const sq     = await chargerGabarit(splitBuffer, activeSheetName);
-  finaliserGabarit(sq.ws, headerRowIndex + headerRowCount + 1);
-  return { srcWs: source.ws, nbCol: source.ws.columnCount, squelette: await sq.wb.xlsx.writeBuffer() };
-}
-
-/** Feuille ExcelJS d'un groupe, prête à écrire ou à copier dans un autre classeur (F12). */
-async function remplirGroupe(groupRows, prep) {
-  const { wb, ws } = await chargerGabarit(prep.squelette, activeSheetName);
-  const debut = headerRowIndex + headerRowCount + 1;   // 1re ligne de données (1-based)
-  groupRows.forEach((row, i) => copierLigne(prep.srcWs, row.__rowNum__ + 1, ws, debut + i, prep.nbCol));
-  finaliserGabarit(ws, debut + groupRows.length);
-  return { wb, ws };
-}
-
-/**
- * Split (.xls / .csv, sans gabarit possible) — construire la feuille de sortie avec SheetJS.
- * Structure :
- *   - Lignes de métadonnées (avant l'en-tête) : copiées telles quelles
- *   - Lignes d'en-tête                        : copiées + style bleu
- *   - Lignes de données du groupe             : copiées + fill alterné
- * Limite SheetJS communautaire : les styles (cell.s) ne sont pas écrits.
- *
- * @param {Array}  groupRows - Lignes du groupe (chacune avec __rowNum__)
- * @returns {object} Feuille SheetJS prête à écrire
- */
-function buildOutputSheet(groupRows) {
-  const ws      = {};
-  const srcRng  = XLSX.utils.decode_range(sourceSheet['!ref'] || 'A1');
-  const minC    = srcRng.s.c;
-  const maxC    = srcRng.e.c;
-  const minR    = srcRng.s.r;
-  const debut   = headerRowIndex + headerRowCount;   // 1re ligne de données (0-based)
-
-  // ── 1. Lignes de métadonnées (avant l'en-tête) — copie brute ──
-  for (let R = minR; R < headerRowIndex; R++) {
-    for (let C = minC; C <= maxC; C++) {
-      const addr = XLSX.utils.encode_cell({ r: R, c: C });
-      if (sourceSheet[addr]) ws[addr] = deepCopyCell(sourceSheet[addr]);
-    }
-  }
-
-  // ── 2. Lignes d'en-tête — copie + style bleu ──
-  for (let R = headerRowIndex; R < debut; R++) {
-    for (let C = minC; C <= maxC; C++) {
-      const addr  = XLSX.utils.encode_cell({ r: R, c: C });
-      ws[addr]    = sourceSheet[addr] ? deepCopyCell(sourceSheet[addr]) : { t: 's', v: '' };
-      ws[addr].s  = {
-        font      : { bold: true, color: { rgb: 'FFFFFF' }, name: 'Arial', sz: 10 },
-        fill      : { patternType: 'solid', fgColor: { rgb: '1F4E79' } },
-        alignment : { horizontal: 'center', vertical: 'center', wrapText: true },
-      };
-    }
-  }
-
-  // ── 3. Lignes de données du groupe — copie depuis la feuille source ──
-  groupRows.forEach((row, idx) => {
-    const origR = row.__rowNum__;
-    const dstR  = debut + idx;
-    const isAlt = (idx % 2 === 1);   // fill alterné sur lignes impaires (2e, 4e…)
-
-    for (let C = minC; C <= maxC; C++) {
-      const srcAddr = XLSX.utils.encode_cell({ r: origR, c: C });
-      const dstAddr = XLSX.utils.encode_cell({ r: dstR,  c: C });
-
-      ws[dstAddr]   = sourceSheet[srcAddr]
-        ? deepCopyCell(sourceSheet[srcAddr])
-        : { t: 's', v: '' };
-
-      ws[dstAddr].s = {};
-      if (isAlt) ws[dstAddr].s.fill = { patternType: 'solid', fgColor: { rgb: 'DEEAF1' } };
-      ws[dstAddr].s.font      = { name: 'Arial', sz: 10 };
-      ws[dstAddr].s.alignment = { horizontal: 'center', vertical: 'center' };
-
-      // Restaurer le format numérique (pourcentage, date…)
-      const fmt = colFormats[C - minC];
-      if (fmt) ws[dstAddr].z = fmt;
-    }
+function nomsFichiers(groupes) {
+  const modele  = document.getElementById('nameTpl').value.trim().replace(/\.xlsx$/i, '') || '{المجموعة}';
+  const erreurs = new Set(), pris = new Set(), cles = Object.keys(groupes);
+  const noms = cles.map((cle, i) => {
+    const nom = modele.replace(/\{([^{}]*)\}/g, (m, champ) => {
+      const c = cleLarge(champ);
+      if (c === cleLarge('المجموعة')) return cle;
+      if (c === cleLarge('الرقم'))    return String(i + 1).padStart(String(cles.length).length, '0');
+      if (c === cleLarge('الملف'))    return fileName;
+      const col = headers.find(h => cleLarge(h) === c);
+      if (!col) { erreurs.add(`${m} غير معروف`); return m; }
+      const valeurs = new Set(groupes[cle].map(r => cleGroupe(r[col])));
+      if (valeurs.size > 1) erreurs.add(`${m} له عدة قيم في الملف الواحد`);
+      return [...valeurs][0];
+    });
+    return nomUnique(nom.replace(/[\\/*?:"<>|]/g, '_').substring(0, 120).replace(/[. ]+$/, '') || '_', pris);
   });
-
-  // ── Propriétés de la feuille ──
-  const lastRow = debut - 1 + groupRows.length;
-
-  ws['!ref'] = XLSX.utils.encode_range({
-    s: { r: minR, c: minC },
-    e: { r: lastRow, c: maxC },
-  });
-
-  // Largeurs de colonnes : copier depuis l'original ou défaut 22 car.
-  ws['!cols'] = sourceSheet['!cols']
-    ? JSON.parse(JSON.stringify(sourceSheet['!cols']))
-    : headers.map(() => ({ wch: 22 }));
-
-  // Hauteurs des lignes au-dessus des données : copier depuis l'original
-  if (sourceSheet['!rows']) {
-    ws['!rows'] = sourceSheet['!rows'].slice(0, debut);
-  }
-
-  // Fusions de cellules : uniquement celles entièrement au-dessus des données
-  if (sourceSheet['!merges']) {
-    ws['!merges'] = sourceSheet['!merges']
-      .filter(m => m.e.r < debut)
-      .map(m => deepCopyCell(m));
-  }
-
-  // Filtre automatique sur la dernière ligne d'en-tête + données
-  ws['!autofilter'] = {
-    ref: XLSX.utils.encode_range({
-      s: { r: debut - 1, c: minC },
-      e: { r: lastRow,        c: maxC },
-    }),
-  };
-
-  return ws;
+  return { noms, erreurs: [...erreurs] };
 }
+document.getElementById('nameTpl').addEventListener('input', () => { if (workbook) updateUniq(); });
+['optUnifier', 'optOneBook', 'splitMode', 'chunkSize', 'triSens'].forEach(id => document.getElementById(id).addEventListener('change', updateUniq));
 
 /* ════════════════════════════════
    QUALITÉ DES DONNÉES (F9) — lecture seule
@@ -737,12 +863,12 @@ function verifierQualite() {
 ════════════════════════════════ */
 
 /**
- * Clé de groupement d'une valeur (comportement historique : texte sans espaces de bord, vide → « فارغ »).
+ * Clé de groupement d'une valeur (texte sans espaces de bord, date lisible, vide → « فارغ »).
  * @param {*} v
  * @returns {string}
  */
 function cleGroupe(v) {
-  return String(v ?? '').trim() || 'فارغ';
+  return texteCellule(v).trim() || 'فارغ';
 }
 
 /**
@@ -847,7 +973,9 @@ document.getElementById('filterCol').addEventListener('change', renderValeursFil
  * @returns {{ [nomGroupe: string]: object[] }}
  */
 function construireGroupes() {
-  const rows   = lignesFiltrees();
+  // Trier d'abord si le tri décide de l'ordre des fichiers ; sinon chaque groupe est trié à la fin
+  const avant  = modeParLignes() || document.getElementById('triCol').value === document.getElementById('colSelect').value;
+  const rows   = avant ? trier(lignesFiltrees()) : lignesFiltrees();
   if (modeParLignes()) {
     const n = tailleParLignes(), nb = Math.ceil(rows.length / n), larg = String(nb).length, g = {};
     for (let i = 0; i < nb; i++) g[String(i + 1).padStart(larg, '0')] = rows.slice(i * n, (i + 1) * n);
@@ -864,6 +992,7 @@ function construireGroupes() {
     if (rep) key = rep.get(cleNormalisee(key));
     (groups[key] ||= []).push(row);
   });
+  if (!avant) Object.keys(groups).forEach(k => { groups[k] = trier(groups[k]); });
   return groups;
 }
 
@@ -902,74 +1031,74 @@ async function splitFile() {
     const groups = construireGroupes();
     const keys   = Object.keys(groups);
     const zip    = new JSZip();
-    const pris   = new Set();   // noms déjà utilisés dans le ZIP
+    const { noms } = nomsFichiers(groups);
+    const pris   = new Set();   // noms de feuilles déjà utilisés
 
-    const info = document.createElement('div');
-    info.className   = 'log-item';
-    info.textContent = splitBuffer
-      ? '📐 القالب: تنسيق الملف الأصلي محفوظ'
-      : '📐 ملف xls/csv: تنسيق افتراضي (لا يمكن استعمال الملف الأصلي كقالب)';
-    logBox.prepend(info);
-
-    // F12 : un seul classeur, une feuille par groupe (ExcelJS si gabarit, sinon SheetJS)
-    const unSeul = document.getElementById('optOneBook').checked;
-    const livreX = unSeul && splitBuffer ? new ExcelJS.Workbook() : null;
-    const livreS = unSeul && !splitBuffer ? XLSX.utils.book_new() : null;
-    const prep   = splitBuffer ? await preparerGabarit() : null;   // F15 : gabarit préparé une seule fois
+    // F12 : un seul classeur, une feuille par groupe
+    const unSeul   = document.getElementById('optOneBook').checked;
+    const feuilles = [];
+    let   resume   = null;
+    // F15 : gabarit préparé une seule fois
+    let gabarit, remplir;
+    if (splitModele) {
+      const colonnes = [...splitModele.headers];
+      if (document.getElementById('optSplitExtra').checked) colonnes.push(...colonnesPerduesSplit());
+      // Relecture sans cellDates : les dates restent des nombres Excel, recopiés tels quels
+      const source = XLSX.read(splitBuffer, { type: 'array', cellNF: true, cellStyles: true }).Sheets[activeSheetName];
+      const lire   = lecteurCellules(source, splitRenoms);
+      const sortie = await ouvrirModele(splitModele, colonnes, logBox);
+      gabarit = sortie.gabarit;
+      remplir = rows => ({ rows: rows.map((row, i) => sortie.ecrire(i, h => lire(row, h))), kept: rows.map(() => null) });
+    } else {
+      gabarit = await openTemplate(splitBuffer, activeSheetName, headerRowIndex + headerRowCount - 1,
+        sheetData[sheetData.length - 1].__rowNum__);
+      logGabarit(logBox, gabarit);
+      remplir = rows => {
+        const kept = rows.map(row => row.__rowNum__);
+        return { rows: kept.map((n, i) => {
+          const xml = gabarit.rows.get(n);
+          keepFormulas(gabarit, sourceSheet, xml, n, headerRowIndex + headerRowCount + i);
+          return xml;
+        }), kept };
+      };
+    }
 
     for (let i = 0; i < keys.length; i++) {
       const key  = keys[i];
       const rows = groups[key];
+      const groupe = remplir(rows);
       let libelle;
 
       if (unSeul) {
-        // Nom de feuille Excel : 31 caractères max, sans \ / ? * [ ] :
-        const nom = nomUnique(key.replace(/[\\/?*[\]:]/g, '_').substring(0, 28), pris);
-        if (livreX) {
-          const { ws } = await remplirGroupe(rows, prep);
-          const dst    = livreX.addWorksheet(nom);
-          dst.model    = { ...ws.model, id: dst.id, name: nom, mergeCells: ws.model.merges };
-        } else {
-          XLSX.utils.book_append_sheet(livreS, buildOutputSheet(rows), nom);
-        }
+        // Nom de feuille Excel : 31 caractères max, sans \ / ? * [ ] : ni apostrophe au début ou à la fin
+        const nom = nomUnique(key.replace(/[\\/?*[\]:]|^'|'$/g, '_').substring(0, 27).replace(/'$/, '_'), pris);
+        feuilles.push({ ...groupe, name: nom });
         libelle = `ورقة «${nom}»`;
       } else {
-        const safe = nomUnique(key.replace(/[\\/*?:"<>|]/g, '_').substring(0, 80), pris);
-        if (splitBuffer) {
-          zip.file(`${safe}.xlsx`, await buildGroupFromTemplate(rows, prep));
-        } else {
-          // Construire la feuille en conservant métadonnées + en-tête du fichier original
-          const ws  = buildOutputSheet(rows);
-          const wb2 = XLSX.utils.book_new();
-          XLSX.utils.book_append_sheet(wb2, ws, activeSheetName.substring(0, 31));
-          zip.file(`${safe}.xlsx`, XLSX.write(wb2, { bookType: 'xlsx', type: 'array', cellStyles: true }));
-        }
-        libelle = `${safe}.xlsx`;
+        zip.file(`${noms[i]}.xlsx`, await fillTemplate(gabarit, [groupe]));
+        libelle = `${noms[i]}.xlsx`;
       }
 
       progFill.style.width = Math.round((i + 1) / keys.length * 100) + '%';
       progTxt.textContent  = `${i + 1} / ${keys.length} — ${key}`;
 
-      const li = document.createElement('div');
-      li.className   = 'log-item';
-      li.textContent = `✓ ${libelle} (${rows.length} صف)`;
-      logBox.prepend(li);
+      ajouterLog(logBox, `✓ ${libelle} (${rows.length} صف)`);
 
       await new Promise(r => setTimeout(r, 0));
     }
+
+    logFormules(logBox, gabarit);
 
     // F4 : synthèse (nombre de lignes par groupe + total) — fichier du ZIP ou feuille du classeur unique
     if (document.getElementById('optSummary').checked) {
       const aoa = [[modeParLignes() ? 'الجزء' : libelleCle(), 'عدد الصفوف'], ...keys.map(k => [k, groups[k].length]),
                    ['المجموع', keys.reduce((s, k) => s + groups[k].length, 0)]];
-      if (livreX) {
-        livreX.addWorksheet(nomUnique('ملخص', pris)).addRows(aoa);
-      } else if (livreS) {
-        XLSX.utils.book_append_sheet(livreS, XLSX.utils.aoa_to_sheet(aoa), nomUnique('ملخص', pris));
+      if (unSeul) {
+        resume = { name: nomUnique('ملخص', pris), aoa };
       } else {
         const wbS = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wbS, XLSX.utils.aoa_to_sheet(aoa), 'ملخص');
-        zip.file(`${nomUnique('_ملخص', pris)}.xlsx`, XLSX.write(wbS, { bookType: 'xlsx', type: 'array' }));
+        zip.file(`${nomUnique('_ملخص', new Set(noms.map(n => n.toLowerCase())))}.xlsx`, XLSX.write(wbS, { bookType: 'xlsx', type: 'array' }));
       }
     }
 
@@ -977,18 +1106,13 @@ async function splitFile() {
     let blob;
     if (unSeul) {
       progTxt.textContent = 'جاري إنشاء الملف...';
-      const buf = livreX ? await livreX.xlsx.writeBuffer() : XLSX.write(livreS, { bookType: 'xlsx', type: 'array', cellStyles: true });
+      const buf = await fillTemplate(gabarit, feuilles, resume);
       blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     } else {
       progTxt.textContent = 'جاري ضغط الملفات...';
       blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
     }
-    const a = Object.assign(document.createElement('a'), {
-      href     : URL.createObjectURL(blob),
-      download : `${base}.${unSeul ? 'xlsx' : 'zip'}`,
-    });
-    a.click();
-    URL.revokeObjectURL(a.href);
+    telecharger(blob, `${base}.${unSeul ? 'xlsx' : 'zip'}`);
 
     progTxt.textContent = unSeul ? `✅ تم — ${keys.length} ورقة في ملف واحد` : `✅ تم — ${keys.length} ملف`;
   } catch (err) {
@@ -1014,8 +1138,10 @@ mergeDrop.addEventListener('drop', e => {
 document.getElementById('mergeInput').addEventListener('change', e => addMergeFiles(e.target.files));
 
 function addMergeFiles(fileList) {
-  // Ignorer les fichiers déjà dans la file
-  const fichiers = Array.from(fileList).filter(f => !mergeQueue.some(q => q.name === f.name));
+  // Ignorer un fichier déjà dans la file (le nom seul ne suffit pas : deux écoles peuvent envoyer « data.xlsx »)
+  const present  = f => mergeQueue.some(q => q.name === f.name && q.size === f.size && q.lastModified === f.lastModified);
+  const messages = Array.from(fileList).filter(present).map(f => `⚠️ ${f.name} — تم تجاهله لأنه مضاف مسبقاً`);
+  const fichiers = Array.from(fileList).filter(f => !present(f));
   // Les lectures se terminent dans un ordre imprévisible (reproduit par T14) : on range chaque
   // résultat à sa place, puis on ajoute à la file dans l'ordre de sélection.
   const lus   = new Array(fichiers.length);
@@ -1023,28 +1149,31 @@ function addMergeFiles(fileList) {
   // Toujours décompter, même en cas d'erreur, sinon la liste ne s'affiche jamais
   const termine = () => {
     if (--pending > 0) return;
-    lus.forEach(it => { if (it && !mergeQueue.some(q => q.name === it.name)) mergeQueue.push(it); });
-    renderMergeList();
+    lus.forEach(it => { if (it && !present(it)) mergeQueue.push(it); });
+    renderMergeList(messages);
   };
-  if (!pending) renderMergeList();
+  if (!pending) renderMergeList(messages);
   fichiers.forEach((file, i) => {
     const reader = new FileReader();
     reader.onerror = () => { alertFichierInvalide(file.name); termine(); };
     reader.onload = e => {
       try {
-        const wb        = XLSX.read(e.target.result, { type: 'array', cellDates: true, cellNF: true, cellStyles: true });
+        // Sans cellDates : les dates restent des nombres Excel, recopiés tels quels
+        const wb        = XLSX.read(e.target.result, { type: 'array', cellNF: true, cellStyles: true, xlfn: true });
         const voulue    = document.getElementById('mSheetSelect').value;   // F13 : feuille choisie, sinon la 1re
         const sheetName = voulue && wb.Sheets[voulue] ? voulue : wb.SheetNames[0];
         const ws        = wb.Sheets[sheetName];
         lus[i] = {
-          name       : file.name,
+          name         : file.name,
+          size         : file.size,
+          lastModified : file.lastModified,
           sheets     : wb.Sheets,
           sheetNames : wb.SheetNames,
           ws,
           sheetName,
-          buffer : estXlsx(file.name) ? e.target.result : null,   // gabarit possible si c'est le 1er fichier
-          ...lireTableau(ws, mergeHeaderStart, mergeHeaderCount),
+          buffer : e.target.result,   // gabarit si ce fichier sert de modèle
         };
+        lireFichierFusion(lus[i]);
       } catch (err) {
         console.error(err);
         alertFichierInvalide(file.name);
@@ -1057,13 +1186,19 @@ function addMergeFiles(fileList) {
   document.getElementById('mergeInput').value = '';
 }
 
+/** Lire le tableau d'un fichier de la file sous l'en-tête commun. */
+function lireFichierFusion(item) {
+  Object.assign(item, lireTableau(item.ws, mergeHeaderStart, mergeHeaderCount));
+  item.entetes = item.headers;
+}
+
 /**
  * Appliquer l'en-tête choisi (1re ligne + nombre de lignes) à tous les fichiers de la file.
  */
 function appliquerEnTeteMerge() {
   ({ debut: mergeHeaderStart, nb: mergeHeaderCount } = lireChampsEnTete('mHeaderRowInput', 'mHeaderCountInput'));
   sauverReglages();
-  mergeQueue.forEach(item => Object.assign(item, lireTableau(item.ws, mergeHeaderStart, mergeHeaderCount)));
+  mergeQueue.forEach(lireFichierFusion);
   renderMergeList();
 }
 
@@ -1075,60 +1210,12 @@ function appliquerFeuilleMerge() {
   mergeQueue.forEach(item => {
     item.sheetName = voulue && item.sheets[voulue] ? voulue : item.sheetNames[0];
     item.ws        = item.sheets[item.sheetName];
-    Object.assign(item, lireTableau(item.ws, mergeHeaderStart, mergeHeaderCount));
+    lireFichierFusion(item);
   });
   renderMergeList();
 }
 document.getElementById('mSheetSelect').addEventListener('change', appliquerFeuilleMerge);
 document.getElementById('optExtraCols').addEventListener('change', () => renderMergeList());
-
-/**
- * Merge (.xlsx) — écrire toutes les lignes dans le 1er fichier, qui sert de gabarit.
- * Titres et en-tête du 1er fichier restent intacts ; chaque ligne reprend la mise en forme
- * des deux premières lignes de données du gabarit (bandes alternées éventuelles).
- * Les colonnes ajoutées (au-delà de celles du 1er fichier) reçoivent un titre dans la dernière
- * ligne d'en-tête et la mise en forme de la dernière colonne d'origine.
- * @param {object[]} allRows  - Lignes normalisées selon colonnes
- * @param {string[]} colonnes - Colonnes du 1er fichier, puis colonnes ajoutées
- * @returns {Promise<ArrayBuffer>}
- */
-async function mergeIntoTemplate(allRows, colonnes) {
-  const ref        = mergeQueue[0];
-  const { wb, ws } = await chargerGabarit(ref.buffer, ref.sheetName);
-  const debut      = mergeHeaderStart + mergeHeaderCount + 1;                    // 1re ligne de données (1-based)
-  const c0         = XLSX.utils.decode_range(ref.ws['!ref'] || 'A1').s.c + 1;   // 1re colonne (1-based)
-  const nRef       = ref.headers.length;
-  const styleDe    = k => c0 + Math.min(k, nRef - 1);   // colonne dont on copie la mise en forme
-
-  // Relever les modèles AVANT d'écrire : les lignes du gabarit vont être écrasées
-  const modeles = ref.sheetData.slice(0, 2).map(r => {
-    const row = ws.getRow(r.__rowNum__ + 1);
-    return { height: row.height, styles: colonnes.map((_, k) => row.getCell(styleDe(k)).style) };
-  });
-
-  // Titres des colonnes ajoutées
-  const ligneTitre = ws.getRow(debut - 1);
-  colonnes.slice(nRef).forEach((h, j) => {
-    const c = c0 + nRef + j;
-    ligneTitre.getCell(c).value = h;
-    ligneTitre.getCell(c).style = ligneTitre.getCell(styleDe(nRef)).style;
-    ws.getColumn(c).width       = ws.getColumn(styleDe(nRef)).width;
-  });
-
-  allRows.forEach((r, i) => {
-    const m   = modeles[i % modeles.length];   // undefined si le gabarit n'a aucune ligne de données
-    const row = ws.getRow(debut + i);
-    if (m) row.height = m.height;
-    colonnes.forEach((h, k) => {
-      const cell = row.getCell(c0 + k);
-      cell.value = valeurPourExcelJS(r[h]);
-      if (m) cell.style = m.styles[k];
-    });
-  });
-
-  finaliserGabarit(ws, debut + allRows.length, colonnes.length > nRef ? c0 + colonnes.length - 1 : undefined);
-  return wb.xlsx.writeBuffer();
-}
 
 /**
  * Supprimer un fichier de la file d'attente de fusion.
@@ -1141,20 +1228,41 @@ function removeMergeFile(idx) {
 
 /**
  * Mettre à jour l'interface Merge selon l'état de mergeQueue.
- * Vérifie la compatibilité des colonnes par rapport au premier fichier.
+ * Vérifie la compatibilité des colonnes par rapport au modèle.
+ * @param {string[]} messages - Avertissements de chargement
  */
-function renderMergeList() {
+function renderMergeList(messages = []) {
   if (!mergeQueue.length) {
     document.getElementById('mergeConfigCard').classList.add('hidden');
     return;
   }
   document.getElementById('mergeConfigCard').classList.remove('hidden');
 
-  const refHeaders = mergeQueue[0].headers;
+  const trouve     = modeleFusion();
+  const ref        = trouve || mergeQueue[0];
+  const cibles     = ref.entetes || ref.headers;
+  // Colonnes confirmées par l'utilisateur : relire le fichier sous les noms du modèle
+  mergeQueue.forEach(item => {
+    const noms = item === ref ? item.entetes : renommer(item.entetes, cibles, mergeCorr);
+    if (noms.some((n, i) => n !== item.headers[i])) {
+      Object.assign(item, lireTableau(item.ws, mergeHeaderStart, mergeHeaderCount, noms));
+    }
+  });
+  const refHeaders = ref.headers;
+  renderCorrespondancesFusion(ref, cibles);
   const list       = document.getElementById('mergeFileList');
   list.innerHTML   = '';
   let totalRows    = 0;
-  const warnings   = [];
+  const warnings   = [...messages];
+  let   perte      = !trouve;   // des données seraient perdues, ou modèle inutilisable
+  if (!trouve) warnings.push(MODELE_INTROUVABLE);
+
+  const selM = document.getElementById('mergeModelSelect');
+  selM.replaceChildren(
+    ...mergeQueue.map((it, i) => new Option(`${i + 1}. ${it.name}`, i)),
+    ...(modeleCharge ? [new Option(`📄 ${modeleCharge.name} (نموذج مرفوع)`, MODELE_CHARGE)] : []));
+  selM.value = mergeModele === MODELE_CHARGE ? MODELE_CHARGE : mergeQueue.indexOf(ref);
+  document.getElementById('mergeModelInfo').textContent = mergeModele === MODELE_CHARGE && trouve ? descriptionModele(trouve) : '';
   const extraOk    = document.getElementById('optExtraCols').checked;   // F13
   const voulue     = document.getElementById('mSheetSelect').value;     // F13
 
@@ -1169,16 +1277,19 @@ function renderMergeList() {
 
     const same       = JSON.stringify(item.headers) === JSON.stringify(refHeaders);
     const enTrop     = item.headers.filter(h => !refHeaders.includes(h));
-    const compatible = same || !enTrop.length || extraOk;
+    // Colonnes non vides absentes du modèle : perdues si on ne les ajoute pas
+    const perdues    = extraOk ? [] : colonnesPerdues(item.headers, item.sheetData, ref);
+    const compatible = !perdues.length;
+    if (!compatible) perte = true;
     const cls  = same ? 'ok' : compatible ? 'warn' : 'err';
     const icon = same ? '✅' : compatible ? '⚠️' : '❌';
 
     if (!same && compatible) {
-      warnings.push(enTrop.length
+      warnings.push(enTrop.length && extraOk
         ? `⚠️ ${item.name} — أعمدة إضافية ستُضاف في آخر الجدول: ${enTrop.join('، ')}`
         : `⚠️ ${item.name} — الأعمدة بترتيب مختلف أو ناقصة`);
     }
-    if (!compatible)         warnings.push(`❌ ${item.name} — هيكل الأعمدة غير متوافق`);
+    if (!compatible)         warnings.push(`❌ ${item.name} — أعمدة غير موجودة في النموذج: ${perdues.join('، ')} — فعّل خيار إضافة الأعمدة أو احذف الملف`);
     if (!item.sheetData.length) warnings.push(`⚠️ ${item.name} — لا توجد بيانات تحت رأس الجدول`);
     if (voulue && item.sheetName !== voulue) {
       warnings.push(`⚠️ ${item.name} — الورقة «${voulue}» غير موجودة، استُعملت «${item.sheetName}»`);
@@ -1204,24 +1315,139 @@ function renderMergeList() {
   warnBox.style.display = warnings.length ? 'block' : 'none';
   warnBox.replaceChildren(...warnings.map(t => Object.assign(document.createElement('div'), { textContent: t })));
 
-  renderFmtList(document.getElementById('mergeFmtList'), refHeaders, mergeQueue[0].colFormats);
+  renderFmtList(document.getElementById('mergeFmtList'), refHeaders, ref.colFormats);
+
+  renderHeaderPreview(document.getElementById('mHrPreview'), refHeaders, ref.debut ?? mergeHeaderStart, ref.nb ?? mergeHeaderCount);
 
   // F10 : colonne clé des doublons (choix conservé ; sinon colonne « Massar / مسار », sinon la 1re)
+  ['mTriCol', 'mTriCol2'].forEach(id => remplirColonnes(id, refHeaders, '— بدون —'));
+  remplirColonnes('suiviCol', refHeaders, '— اسم الملف —');
+  renderSuivi();
+  const qualite = document.getElementById('mQualCol'), choisie = qualite.value;
+  remplirColonnes('mQualCol', refHeaders, '— بدون —');
+  if (!choisie) qualite.value = refHeaders.find(h => /massar|مسار/i.test(h)) || '';
+  document.getElementById('mQualReport').replaceChildren();
+
   const selDedup = document.getElementById('mDedupCol');
   const avant    = selDedup.value;
   selDedup.replaceChildren(...refHeaders.map(h => new Option(h, h)));
   selDedup.value = refHeaders.includes(avant) ? avant : (refHeaders.find(h => /massar|مسار/i.test(h)) || refHeaders[0]);
 
-  // Désactiver si un fichier est totalement incompatible, ou s'il n'y a aucune ligne à fusionner
+  // Désactiver si un fichier est totalement incompatible, si des colonnes seraient perdues, ou s'il n'y a aucune ligne
   const hasError = mergeQueue.some(item =>
     item.headers.length > 0 && !item.headers.some(h => refHeaders.includes(h))
   );
-  document.getElementById('mergeBtn').disabled = hasError || totalRows === 0;
+  document.getElementById('mergeBtn').disabled = hasError || perte || totalRows === 0;
 
   document.getElementById('mergeProgWrap').style.display = 'none';
   document.getElementById('mergeLog').style.display      = 'none';
   document.getElementById('mergeLog').innerHTML          = '';
   document.getElementById('mergeProgFill').style.width   = '0%';
+}
+
+/** Colonnes des fichiers à faire correspondre à celles du modèle. */
+function renderCorrespondancesFusion(ref, cibles) {
+  const sources = new Map();
+  mergeQueue.filter(it => it !== ref).forEach(it => it.entetes.forEach((h, i) => {
+    if (cibles.includes(h) || !it.sheetData.some(r => r[it.headers[i]] !== '')) return;
+    const libres = cibles.filter(c => !it.entetes.includes(c));
+    sources.set(h, sources.has(h) ? sources.get(h).filter(c => libres.includes(c)) : libres);
+  }));
+  renderCorrespondances(document.getElementById('mergeCorr'), sources, cibles, mergeCorr, () => renderMergeList());
+}
+
+/* ── Suivi des établissements attendus ── */
+
+/**
+ * Comparer les fichiers reçus à la liste des établissements attendus.
+ * Recherche par nom de fichier (le nom attendu le plus long l'emporte : « النور 2 » avant « النور »)
+ * ou par valeur d'une colonne.
+ * @returns {{ attendus: Map<string, string>, recus: Map<string, Set<string>>, inconnus: string[] }}
+ */
+function suiviEtablissements() {
+  const attendus = new Map();
+  document.getElementById('suiviListe').value.split('\n').forEach(l => {
+    const k = cleLarge(l);
+    if (k && !attendus.has(k)) attendus.set(k, l.trim());
+  });
+  const recus = new Map([...attendus.keys()].map(k => [k, new Set()]));
+  const inconnus = [];
+  const col = document.getElementById('suiviCol').value;
+  mergeQueue.forEach((it, i) => {
+    const fichier = `${i + 1}. ${it.name}`;
+    if (!col) {
+      const nom = ` ${cleLarge(it.name.replace(/\.[^.]+$/, ''))} `;
+      const k   = [...attendus.keys()].filter(a => nom.includes(` ${a} `)).sort((a, b) => b.length - a.length)[0];
+      if (k) recus.get(k).add(fichier); else inconnus.push(fichier);
+      return;
+    }
+    const valeurs = new Map(it.sheetData.map(r => String(r[col] ?? '').trim()).filter(Boolean).map(v => [cleLarge(v), v]));
+    if (!valeurs.size) inconnus.push(`${fichier} (العمود فارغ)`);
+    valeurs.forEach((v, k) => { if (recus.has(k)) recus.get(k).add(fichier); else inconnus.push(`${v} (${fichier})`); });
+  });
+  return { attendus, recus, inconnus };
+}
+
+function renderSuivi() {
+  const box = document.getElementById('suiviRapport');
+  const { attendus, recus, inconnus } = suiviEtablissements();
+  if (!attendus.size) { box.replaceChildren(); return; }
+  const manquants = [...recus].filter(([, f]) => !f.size).map(([k]) => attendus.get(k));
+  const doubles   = [...recus].filter(([, f]) => f.size > 1).map(([k, f]) => `${attendus.get(k)}: ${[...f].join(' + ')}`);
+  afficherLignes(box, [
+    `📋 المتوصل بها: ${attendus.size - manquants.length} / ${attendus.size}`,
+    ...(manquants.length ? [`❌ لم ترسل بعد (${manquants.length}):`, ...manquants.map(m => `• ${m}`)] : ['✅ توصلنا بجميع المؤسسات']),
+    ...(doubles.length ? [`⚠️ أكثر من ملف (${doubles.length}):`, ...doubles.map(m => `• ${m}`)] : []),
+    ...(inconnus.length ? [`❔ غير موجودة في اللائحة (${inconnus.length}):`, ...inconnus.map(m => `• ${m}`)] : []),
+  ]);
+}
+document.getElementById('suiviListe').addEventListener('input', renderSuivi);
+document.getElementById('suiviCol').addEventListener('change', renderSuivi);
+
+/* ── Qualité des fichiers à fusionner (lecture seule) ── */
+
+/**
+ * Anomalies de tous les fichiers de la file.
+ * @param {string} col - Colonne du code Massar ('' : ne pas contrôler les codes)
+ * @returns {any[][]} [type, fichier, ligne Excel ou '', colonne, valeur]
+ */
+function anomaliesFusion(col) {
+  const res = [], codes = new Map();
+  const attendues = (modeleFusion() || mergeQueue[0]).headers.filter(h => !/^عمود [A-Z]+$/.test(h));
+  mergeQueue.forEach(it => {
+    attendues.forEach(h => {
+      if (!it.headers.includes(h)) { res.push(['عمود غير موجود', it.name, '', h, '']); return; }
+      const vides = it.sheetData.filter(r => String(r[h] ?? '').trim() === '');
+      if (vides.length && vides.length === it.sheetData.length) res.push(['عمود فارغ كلياً', it.name, '', h, '']);
+      else vides.forEach(r => res.push(['خانة فارغة', it.name, r.__rowNum__ + 1, h, '']));
+    });
+    if (!col) return;
+    it.sheetData.forEach(r => {
+      const v = String(r[col] ?? '').trim(), place = [it.name, r.__rowNum__ + 1, col, v];
+      if (!v) return;
+      if (!RE_MASSAR.test(v)) res.push(['رمز غير صالح', ...place]);
+      codes.set(v.toUpperCase(), [...(codes.get(v.toUpperCase()) || []), place]);
+    });
+  });
+  codes.forEach(places => { if (places.length > 1) places.forEach(p => res.push(['رمز مكرر', ...p])); });
+  return res;
+}
+
+function verifierQualiteFusion() {
+  const box  = document.getElementById('mQualReport');
+  const liste = anomaliesFusion(document.getElementById('mQualCol').value);
+  if (!liste.length) { afficherLignes(box, ['✅ لم يُعثر على أي خلل']); return; }
+  const types = new Map();
+  liste.forEach(a => { if (types.has(a[0])) types.get(a[0]).push(a); else types.set(a[0], [a]); });
+  afficherLignes(box, [...types].flatMap(([type, l]) => [
+    `⚠️ ${type}: ${l.length}`,
+    ...l.slice(0, 5).map(([, f, n, c, v]) => `• ${f}${n ? ` — السطر ${n}` : ''} — ${c}${v ? `: ${v}` : ''}`),
+    ...(l.length > 5 ? ['…'] : []),
+  ]));
+  const btn = Object.assign(document.createElement('button'), { className: 'hr-apply', textContent: '📥 تنزيل التقرير الكامل' });
+  btn.addEventListener('click', () => telecharger(
+    classeurSimple([{ nom: 'جودة البيانات', aoa: [['الخلل', 'الملف', 'السطر', 'العمود', 'القيمة'], ...liste] }]), 'تقرير_الجودة.xlsx'));
+  box.append(btn);
 }
 
 /* ════════════════════════════════
@@ -1242,38 +1468,30 @@ async function mergeFiles() {
   logBox.innerHTML     = '';
 
   try {
-    const refHeaders = mergeQueue[0].headers;
-    const refFormats = mergeQueue[0].colFormats;
+    const ref        = modeleFusion();
+    const refHeaders = ref.headers;
     const colonnes   = [...refHeaders];
-    // F13 : colonnes absentes du 1er fichier, ajoutées à la fin dans leur ordre d'apparition
+    // F13 : colonnes absentes du modèle, ajoutées à la fin dans leur ordre d'apparition
     if (document.getElementById('optExtraCols').checked) {
-      mergeQueue.slice(1).forEach(it => it.headers.forEach(h => { if (!colonnes.includes(h)) colonnes.push(h); }));
+      mergeQueue.forEach(it => it.headers.forEach(h => { if (!colonnes.includes(h)) colonnes.push(h); }));
     }
     // F7 : colonne « fichier source » (nom rendu unique face aux colonnes existantes)
     const colSource  = document.getElementById('optSource').checked
       ? nomUnique('الملف المصدر', new Set(colonnes.map(h => h.toLowerCase())))
       : null;
     if (colSource) colonnes.push(colSource);
-    let allRows = [];
+    let lignes = [];   // { item, row, source }
+    const sources = new Set();
 
     for (let i = 0; i < mergeQueue.length; i++) {
-      const item = mergeQueue[i];
-      // Normaliser les lignes selon l'ordre des colonnes du 1er fichier
-      const normalized = item.sheetData.map(row => {
-        const out = {};
-        colonnes.forEach(h => { out[h] = (row[h] !== undefined ? row[h] : ''); });
-        if (colSource) out[colSource] = item.name;
-        return out;
-      });
-      allRows = allRows.concat(normalized);
+      const item   = mergeQueue[i];
+      const source = nomUnique(item.name, sources);   // deux fichiers peuvent porter le même nom
+      lignes = lignes.concat(item.sheetData.map(row => ({ item, row, source })));
 
       progFill.style.width = Math.round((i + 1) / mergeQueue.length * 100) + '%';
       progTxt.textContent  = `${i + 1} / ${mergeQueue.length} — ${item.name}`;
 
-      const li = document.createElement('div');
-      li.className   = 'log-item';
-      li.textContent = `✓ ${item.name} — ${item.sheetData.length.toLocaleString()} صف`;
-      logBox.prepend(li);
+      ajouterLog(logBox, `✓ ${item.name} — ${item.sheetData.length.toLocaleString()} صف`);
 
       await new Promise(r => setTimeout(r, 0));
     }
@@ -1282,8 +1500,8 @@ async function mergeFiles() {
     let supprimes = 0;
     if (document.getElementById('optDedup').checked) {
       const cle = document.getElementById('mDedupCol').value, vus = new Set();
-      allRows = allRows.filter(r => {
-        const k = String(r[cle] ?? '').trim().toUpperCase();
+      lignes = lignes.filter(({ row }) => {
+        const k = String(row[cle] ?? '').trim().toUpperCase();
         if (!k) return true;   // clé vide : jamais considérée comme un doublon
         if (vus.has(k)) { supprimes++; return false; }
         vus.add(k);
@@ -1291,28 +1509,13 @@ async function mergeFiles() {
       });
     }
 
-    progTxt.textContent = 'جاري إنشاء الملف...';
-    let buf;
-    if (mergeQueue[0].buffer) {
-      // Le 1er fichier (.xlsx) sert de gabarit : titres, en-tête et mise en forme conservés
-      buf = await mergeIntoTemplate(allRows, colonnes);
-    } else {
-      // 1er fichier .xls : en-tête sur une ligne + mise en forme par défaut (styles non écrits par SheetJS)
-      const ws = XLSX.utils.json_to_sheet(allRows, { header: colonnes });
-      styleSheet(ws, colonnes, refFormats);
-      const wb2 = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb2, ws, mergeQueue[0].sheetName.substring(0, 31));
-      buf = XLSX.write(wb2, { bookType: 'xlsx', type: 'array', cellStyles: true });
-    }
-    const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-    const a    = Object.assign(document.createElement('a'), {
-      href     : URL.createObjectURL(blob),
-      download : `merged_${mergeQueue.length}_files_${allRows.length}rows.xlsx`,
-    });
-    a.click();
-    URL.revokeObjectURL(a.href);
+    lignes = trier(lignes, 'm', l => l.row);
 
-    progTxt.textContent = `✅ تم — ${allRows.length.toLocaleString()} صف في ملف واحد`
+    progTxt.textContent = 'جاري إنشاء الملف...';
+    const buf  = await remplirFusion(ref, lignes, colonnes, colSource, logBox);
+    telecharger(buf, `merged_${mergeQueue.length}_files_${lignes.length}rows.xlsx`);
+
+    progTxt.textContent = `✅ تم — ${lignes.length.toLocaleString()} صف في ملف واحد`
       + (supprimes ? ` — حُذف ${supprimes} صف مكرر` : '');
   } catch (err) {
     console.error(err);
@@ -1321,6 +1524,26 @@ async function mergeFiles() {
     btn.textContent = '🔗 تجميع وتنزيل XLSX';
     btn.disabled    = false;
   }
+}
+
+/**
+ * Écrire toutes les lignes dans le modèle, dans l'ordre donné.
+ * Si le modèle est un des fichiers fusionnés, ses propres lignes restent telles quelles ;
+ * les autres prennent sa mise en forme.
+ * @param {object} ref - Tableau du modèle (modeleFusion)
+ * @param {{ item: object, row: object, source: string }[]} lignes
+ * @param {string[]} colonnes - Colonnes du modèle, puis colonnes ajoutées
+ * @param {string|null} colSource - Colonne « fichier source »
+ * @returns {Promise<Uint8Array>}
+ */
+async function remplirFusion(ref, lignes, colonnes, colSource, logBox) {
+  const { gabarit, ecrire } = await ouvrirModele(ref, colonnes, logBox);
+  const lecteurs = new Map(mergeQueue.map(it => [it, lecteurCellules(it.ws, it.headers)]));
+  const rows = lignes.map(({ item, row, source }, i) => ecrire(i,
+    h => (h === colSource ? { t: 's', v: source } : lecteurs.get(item)(row, h)),
+    item === ref ? row.__rowNum__ : undefined));
+  logFormules(logBox, gabarit);
+  return fillTemplate(gabarit, [{ rows, kept: lignes.map(l => (l.item === ref ? l.row.__rowNum__ : null)) }]);
 }
 
 /* ════════════════════════════════

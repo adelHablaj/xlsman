@@ -4,10 +4,10 @@
    hors ligne l'outil reste utilisable. Ne voit jamais les fichiers Excel : ils sont lus
    par le navigateur (FileReader), pas téléchargés.
    ═══════════════════════════════════════════════ */
-const CACHE    = 'xlsman-v1';
+const CACHE    = 'xlsman-v3';
 const FICHIERS = [
-  './', './index.html', './styles.css', './app.js', './manifest.webmanifest',
-  './vendor/xlsx.full.min.js', './vendor/jszip.min.js', './vendor/exceljs.min.js',
+  './', './index.html', './styles.css', './app.js', './template.js', './outils.js', './manifest.webmanifest',
+  './vendor/xlsx.full.min.js', './vendor/jszip.min.js',
   './icons/icon-192.png', './icons/icon-512.png',
 ];
 

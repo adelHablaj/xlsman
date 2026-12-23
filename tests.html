@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<meta charset="UTF-8">
+<title>Tests xlsxman</title>
+<!-- À ouvrir via un serveur local (Herd), pas en file:// -->
+<pre id="out">…</pre>
+<iframe id="app" src="index.html" hidden></iframe>
+<script>
+// Exécuté dans la page de l'application, pour accéder à son état
+async function suite() {
+  const results = [];
+  let blob = null;
+  URL.createObjectURL = b => { blob = b; return '#'; };
+  URL.revokeObjectURL = () => {};
+  HTMLAnchorElement.prototype.click = () => {};
+  const alerts = [];
+  window.alert = m => alerts.push(m);
+  // Partir des réglages par défaut, sans toucher à ceux que l'utilisateur a mémorisés
+  window.sauverReglages = () => {};
+
+  const $ = id => document.getElementById(id);
+  $('optMemo').checked = false;
+  document.querySelectorAll('[data-memo]').forEach(el => {
+    if (el.type === 'checkbox') el.checked = false;
+    else if (el.tagName === 'SELECT') el.selectedIndex = 0;
+    else el.value = el.defaultValue;
+  });
+  modeleCharge = null;
+  mergeCorr.clear();
+  splitCorr.clear();
+  mergeHeaderStart = 0;
+  mergeHeaderCount = 1;
+  const until = async f => {
+    for (let i = 0; i < 150; i++) { if (f()) return; await new Promise(r => setTimeout(r, 20)); }
+    throw new Error('délai dépassé');
+  };
+  const eq = (a, b) => {
+    if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`obtenu ${JSON.stringify(a)}, attendu ${JSON.stringify(b)}`);
+  };
+  const test = async (name, f) => {
+    try { await f(); results.push(`OK    ${name}`); }
+    catch (e) { results.push(`ÉCHEC ${name} : ${e.message}`); }
+  };
+  const file = (rows, name = 't.xlsx', edit = () => {}, opts = {}) => {
+    const ws = XLSX.utils.aoa_to_sheet(rows), wb = XLSX.utils.book_new();
+    edit(ws);
+    XLSX.utils.book_append_sheet(wb, ws, 'S');
+    return new File([XLSX.write(wb, { type: 'array', bookType: 'xlsx' })], name, opts);
+  };
+  const sheet = data => { const wb = XLSX.read(data, { type: 'array' }); return wb.Sheets[wb.SheetNames[0]]; };
+  const rowsOf = ws => XLSX.utils.sheet_to_json(ws, { header: 1 });
+  const setHeader = (row, count = 1) => {
+    $('headerRowInput').value = row;
+    $('headerCountInput').value = count;
+    applyHeaderRow();
+  };
+  const setMergeHeader = (row, count = 1) => {
+    $('mHeaderRowInput').value = row;
+    $('mHeaderCountInput').value = count;
+    appliquerEnTeteMerge();
+  };
+  const option = (id, on) => { $(id).checked = on; $(id).dispatchEvent(new Event('change')); };
+  const load = async f => { workbook = null; handleSplitFile(f); await until(() => workbook); await new Promise(r => setTimeout(r)); };
+  const run = async () => { blob = null; await splitFile(); if (!blob) throw new Error($('splitProgTxt').textContent); return blob; };
+  const runMerge = async () => { blob = null; await mergeFiles(); if (!blob) throw new Error($('mergeProgTxt').textContent); return blob.arrayBuffer(); };
+  const split = async (f, col) => {
+    await load(f);
+    $('colSelect').value = col;
+    await run();
+    const zip = await JSZip.loadAsync(blob), out = {};
+    for (const n of Object.keys(zip.files)) out[n] = sheet(await zip.files[n].async('uint8array'));
+    return out;
+  };
+  const add = async (files, count) => { addMergeFiles(files); await until(() => mergeQueue.length === count); };
+  const merge = async () => rowsOf(sheet(await runMerge()));
+
+  await test('split : ligne vide mise en forme', async () => {
+    const f = file([['E', 'N'], ['A', 'a1'], ['X', 'x'], ['B', 'b1'], ['A', 'a2'], ['B', 'b2']]);
+    const z = await JSZip.loadAsync(f), p = 'xl/worksheets/sheet1.xml';
+    z.file(p, (await z.file(p).async('string')).replace(/<row r="3"[\s\S]*?<\/row>/, '<row r="3"><c r="A3" s="0"/><c r="B3" s="0"/></row>'));
+    const out = await split(new File([await z.generateAsync({ type: 'uint8array' })], 'v.xlsx'), 'E');
+    eq(rowsOf(out['A.xlsx']), [['E', 'N'], ['A', 'a1'], ['A', 'a2']]);
+    eq(rowsOf(out['B.xlsx']), [['E', 'N'], ['B', 'b1'], ['B', 'b2']]);
+  });
+  await test('split : noms de fichiers en collision', async () => {
+    const out = await split(file([['C', 'N'], ['1/2', 'p'], ['1_2', 'q'], ['1*2', 'r'], ['ab', 's'], ['AB', 't']]), 'C');
+    eq(Object.keys(out), ['1_2.xlsx', '1_2_2.xlsx', '1_2_3.xlsx', 'ab.xlsx', 'AB_2.xlsx']);
+  });
+  await test('split : formule de la même ligne conservée, les autres remplacées par leur valeur', async () => {
+    const out = await split(file([['K', 'Q', 'T'], ['A', 1, 10], ['B', 7, 70]], 'f.xlsx', ws => { ws.C2.f = 'B2*10'; ws.C3.f = 'B3*10'; }), 'K');
+    eq([out['B.xlsx'].C2.v, out['B.xlsx'].C2.f], [70, 'B2*10']);
+    const cumul = await split(file([['K', 'Q', 'T'], ['A', 1, 1], ['B', 7, 8]], 'f.xlsx', ws => { ws.C3.f = 'C2+B3'; }), 'K');
+    eq([cumul['B.xlsx'].C2.v, cumul['B.xlsx'].C2.f ?? null, $('splitLog').textContent.includes('C')], [8, null, true]);
+  });
+  await test('split : guillemet dans un en-tête', async () => {
+    const out = await split(file([['Nom "FR"', 'V'], ['A', 1], ['B', 2]]), 'Nom "FR"');
+    eq(Object.keys(out), ['A.xlsx', 'B.xlsx']);
+  });
+  await test('merge : même nom, contenus différents ; vrai doublon signalé', async () => {
+    mergeQueue.length = 0;
+    const a = file([['N'], ['ecole1']], 'data.xlsx', undefined, { lastModified: 1 });
+    const b = file([['N'], ['ecole2']], 'data.xlsx', undefined, { lastModified: 2 });
+    await add([a], 1);
+    await add([b], 2);
+    addMergeFiles([a]);
+    eq([mergeQueue.length, $('mergeWarnBox').textContent.includes('data.xlsx')], [2, true]);
+    eq(await merge(), [['N'], ['ecole1'], ['ecole2']]);
+  });
+  await test('merge : texte non converti avec perte', async () => {
+    mergeQueue.length = 0;
+    await add([file([['T'], [5], ['0612345678'], ['3,75'], ['12/20'], ['12.5']], 'n.xlsx', ws => { ws.A2.z = '0'; })], 1);
+    eq(await merge(), [['T'], [5], ['0612345678'], ['3,75'], ['12/20'], ['12.5']]);
+  });
+  await test('merge : bloquée si une colonne serait perdue', async () => {
+    mergeQueue.length = 0;
+    await add([file([['N', 'V'], ['x', 1]], 'a.xlsx')], 1);
+    await add([file([['N', 'Autre'], ['y', 'perdu']], 'b.xlsx')], 2);
+    eq([$('mergeBtn').disabled, $('mergeWarnBox').textContent.includes('Autre')], [true, true]);
+    removeMergeFile(1);
+    eq($('mergeBtn').disabled, false);
+  });
+  await test('merge : colonne supplémentaire vide acceptée', async () => {
+    mergeQueue.length = 0;
+    await add([file([['N'], ['x']], 'a.xlsx')], 1);
+    await add([file([['N', 'Vide'], ['y', '']], 'b.xlsx')], 2);
+    eq($('mergeBtn').disabled, false);
+    eq(await merge(), [['N'], ['x'], ['y']]);
+  });
+  // Titre fusionné, total, hauteur de ligne, formats : tout doit venir du fichier d'origine
+  const styled = (rows, name) => file([['Titre', '', ''], ['Total', '', 0], ['E', 'N', 'V'], ...rows], name, ws => {
+    ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 2 } }];
+    ws['!rows'] = [{ hpt: 40 }, {}, { hpt: 30 }, ...rows.map(() => ({ hpt: 22 }))];
+    ws['!cols'] = [{ wch: 31 }, { wch: 12 }, { wch: 9 }];
+    ws.C2.f = 'SUM(C4:C99)';
+    rows.forEach((_, i) => { ws['C' + (i + 4)].z = '0.00'; });
+  });
+  const part = async (data, p) => (await JSZip.loadAsync(data)).file(p).async('string');
+  await test('split : mise en forme du gabarit conservée, sans données des autres groupes', async () => {
+    const src = styled([['A', 'a1', 1], ['B', 'SECRET', 2], ['A', 'a2', 3]]);
+    await load(src);
+    setHeader(3);
+    await run();
+    const zip = await JSZip.loadAsync(blob), a = await zip.file('A.xlsx').async('uint8array');
+    eq(await part(a, 'xl/styles.xml'), await part(src, 'xl/styles.xml'));
+    const xml = await part(a, 'xl/worksheets/sheet1.xml');
+    eq(['<mergeCell ref="A1:C1"', 'ht="40"', 'ht="30"', 'ht="22"', 'SUM(C4:C99)'].filter(t => !xml.includes(t)), []);
+    eq(xml.match(/<cols>.*<\/cols>/)[0], (await part(src, 'xl/worksheets/sheet1.xml')).match(/<cols>.*<\/cols>/)[0]);
+    const all = await JSZip.loadAsync(a);
+    for (const f of Object.values(all.files)) if (!f.dir && (await f.async('string')).includes('SECRET')) throw new Error(`fuite dans ${f.name}`);
+    const ws = XLSX.read(a, { type: 'array', cellNF: true }).Sheets.S;
+    eq([ws.B4.v, ws.B5.v, ws.C5.v, ws.C5.z, ws.B6 ?? null, ws.C2?.v ?? null], ['a1', 'a2', 3, '0.00', null, null]);
+  });
+  await test('merge : lignes ajoutées au format du premier fichier, ordre de sélection respecté', async () => {
+    mergeQueue.length = 0;
+    const a = file([['N', 'V'], ['x', 1]], 'a.xlsx', ws => { ws.B2.z = '0.00'; });
+    const b = file([['V', 'N'], [2, 'y']], 'b.xlsx');
+    await add([a, b], 2);
+    const ws = XLSX.read(await runMerge(), { type: 'array', cellNF: true }).Sheets.S;
+    eq([rowsOf(ws), ws.B3.z], [[['N', 'V'], ['x', 1], ['y', 2]], '0.00']);
+  });
+  await test('division puis fusion avec titre : on retrouve le fichier de départ', async () => {
+    await load(styled([['A', 'a1', 1], ['B', 'b1', 2], ['A', 'a2', 3]]));
+    setHeader(3);
+    await run();
+    const zip = await JSZip.loadAsync(blob);
+    const parts = await Promise.all(Object.values(zip.files).map(async f => new File([await f.async('uint8array')], f.name)));
+    mergeQueue.length = 0;
+    await add(parts, 2);
+    setMergeHeader(3);
+    eq([$('mergeBtn').disabled, $('mstRows').textContent, $('mHrPreview').textContent.includes('N')], [false, '3', true]);
+    const data = await runMerge(), out = rowsOf(sheet(data));
+    eq([out[0][0], out[1][0], out.slice(2)], ['Titre', 'Total', [['E', 'N', 'V'], ['A', 'a1', 1], ['A', 'a2', 3], ['B', 'b1', 2]]]);
+    const xml = await part(data, 'xl/worksheets/sheet1.xml');
+    eq(['<mergeCell ref="A1:C1"', 'ht="40"', 'SUM(C4:C99)'].filter(t => !xml.includes(t)), []);
+    setMergeHeader(1);
+  });
+  await test('merge : fichier illisible signalé sans bloquer les autres', async () => {
+    mergeQueue.length = 0;
+    await add([new File([new Uint8Array([80, 75, 3, 4, 1, 2])], 'abime.xlsx'), file([['N'], ['x']], 'ok.xlsx')], 1);
+    eq([alerts.some(m => m.includes('abime.xlsx')), $('mergeBtn').disabled], [true, false]);
+  });
+  await test('split : en-tête sur deux lignes', async () => {
+    await load(file([['Ecole', 'Notes', ''], ['', 'S1', 'S2'], ['A', 1, 2], ['B', 3, 4]], 't.xlsx', ws => {
+      ws['!merges'] = [{ s: { r: 0, c: 1 }, e: { r: 0, c: 2 } }];
+    }));
+    setHeader(1, 2);
+    eq(headers, ['Ecole', 'Notes / S1', 'Notes / S2']);
+    await run();
+    const b = await (await JSZip.loadAsync(blob)).file('B.xlsx').async('uint8array');
+    eq(rowsOf(sheet(b)).map(r => r.filter(v => v !== '')), [['Ecole', 'Notes'], ['S1', 'S2'], ['B', 3, 4]]);
+    if (!(await part(b, 'xl/worksheets/sheet1.xml')).includes('<mergeCell ref="B1:C1"')) throw new Error('fusion perdue');
+  });
+  await test('split : un seul classeur + résumé, formules suivant le nom de feuille', async () => {
+    await load(file([['Total', 0], ['E', 'V'], ['A', 1], ['B', 2], ["C'D", 3]], 't.xlsx', ws => { ws.B1.f = 'SUM(S!B3:B99)'; }));
+    setHeader(2);
+    option('optOneBook', true);
+    option('optSummary', true);
+    try {
+      const wb = XLSX.read(await (await run()).arrayBuffer(), { type: 'array', sheetStubs: true });
+      eq(wb.SheetNames, ['A', 'B', "C'D", 'ملخص']);
+      eq([wb.Sheets.B.B1.f, wb.Sheets["C'D"].B1.f], ["SUM('B'!B3:B99)", "SUM('C''D'!B3:B99)"]);
+      eq(rowsOf(wb.Sheets.B).slice(1), [['E', 'V'], ['B', 2]]);
+      eq(rowsOf(wb.Sheets['ملخص']), [['E', 'عدد الصفوف'], ['A', 1], ['B', 1], ["C'D", 1], ['المجموع', 3]]);
+    } finally { option('optOneBook', false); option('optSummary', false); }
+  });
+  await test('split : filtre, valeurs semblables réunies, nom de date lisible', async () => {
+    await load(file([['E', 'D'], ['مدرسة', 45901], ['مدرسه', 45901], ['X', 45902]], 't.xlsx', ws => {
+      ['B2', 'B3', 'B4'].forEach(a => { ws[a].z = 'dd/mm/yyyy'; });
+    }));
+    basculerFiltre('E', 'X', false);
+    option('optUnifier', true);
+    try {
+      eq(Object.keys((await JSZip.loadAsync(await run())).files).length, 1);
+      $('colSelect').value = 'D';
+      eq(Object.keys((await JSZip.loadAsync(await run())).files), ['01_09_2025.xlsx']);
+    } finally { option('optUnifier', false); }
+  });
+  await test('merge : colonnes ajoutées, fichier source, doublons, formats de date', async () => {
+    mergeQueue.length = 0;
+    await add([
+      file([['N', 'V'], ['x', 1], ['y', 2]], 'a.xlsx', ws => { ws['!autofilter'] = { ref: 'A1:B3' }; ws['!cols'] = [{ wch: 10 }, { wch: 25 }]; }),
+      file([['N', 'D', 'V'], ['x', 45901, 9], ['z', 45902, 3]], 'b.xlsx', ws => { ws.B2.z = ws.B3.z = 'dd/mm/yyyy'; }),
+    ], 2);
+    ['optExtraCols', 'optSource', 'optDedup'].forEach(id => option(id, true));
+    $('mDedupCol').value = 'N';
+    try {
+      eq($('mergeBtn').disabled, false);
+      const data = await runMerge(), ws = XLSX.read(data, { type: 'array', cellNF: true }).Sheets.S;
+      eq(XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' }), [
+        ['N', 'V', 'D', 'الملف المصدر'], ['x', '1', '', 'a.xlsx'], ['y', '2', '', 'a.xlsx'], ['z', '3', '02/09/2025', 'b.xlsx']]);
+      const xml = await part(data, 'xl/worksheets/sheet1.xml');
+      eq([xml.includes('<autoFilter'), xml.includes('min="3" max="4"')], [false, true]);
+    } finally { ['optExtraCols', 'optSource', 'optDedup'].forEach(id => option(id, false)); }
+  });
+  await test('merge : premier fichier sans données utilisé comme modèle', async () => {
+    mergeQueue.length = 0;
+    await add([file([['N', 'V']], 'modele.xlsx'), file([['N', 'V'], ['x', 1]], 'a.xlsx')], 2);
+    eq(await merge(), [['N', 'V'], ['x', 1]]);
+  });
+  await test('merge : .xls sans perte de texte', async () => {
+    const ws = XLSX.utils.aoa_to_sheet([['T'], [5], ['0612345678'], ['3,75']]), wb = XLSX.utils.book_new();
+    ws.A2.z = '0';
+    XLSX.utils.book_append_sheet(wb, ws, 'S');
+    mergeQueue.length = 0;
+    await add([new File([XLSX.write(wb, { type: 'array', bookType: 'biff8' })], 'a.xls')], 1);
+    eq(await merge(), [['T'], [5], ['0612345678'], ['3,75']]);
+  });
+  // Filtre actif : critère + ligne masquée
+  const filtered = async f => {
+    const z = await JSZip.loadAsync(f), p = 'xl/worksheets/sheet1.xml';
+    const x = (await z.file(p).async('string')).replace(/<autoFilter ref="([^"]*)"\/>/, '<autoFilter ref="$1"><filterColumn colId="0"><filters><filter val="A"/></filters></filterColumn></autoFilter>');
+    if (!x.includes('filterColumn')) throw new Error('filtre de test absent');
+    z.file(p, x);
+    return new File([await z.generateAsync({ type: 'uint8array' })], f.name);
+  };
+  const withFilter = (rows, name) => filtered(file(rows, name, ws => {
+    ws['!autofilter'] = { ref: ws['!ref'] };
+    ws['!rows'] = [{}, {}, { hidden: true }];
+  }));
+  await test('filtres supprimés et lignes masquées réaffichées (division et fusion)', async () => {
+    const f = await withFilter([['E', 'V'], ['A', 1], ['B', 2]], 'f.xlsx');
+    if (!(await part(f, 'xl/worksheets/sheet1.xml')).includes('hidden="1"')) throw new Error('ligne masquée de test absente');
+    await load(f);
+    $('colSelect').value = 'E';
+    const zip = await JSZip.loadAsync(await run());
+    const b = await part(await zip.file('B.xlsx').async('uint8array'), 'xl/worksheets/sheet1.xml');
+    mergeQueue.length = 0;
+    await add([f], 1);
+    const data = await runMerge(), m = await part(data, 'xl/worksheets/sheet1.xml');
+    eq([b, m].map(x => [x.includes('autoFilter'), x.includes('hidden=')]), [[false, false], [false, false]]);
+    if ((await part(data, 'xl/workbook.xml')).includes('_FilterDatabase')) throw new Error('nom de filtre restant');
+    eq(rowsOf(sheet(data)), [['E', 'V'], ['A', 1], ['B', 2]]);
+  });
+  const upload = async (id, f) => {
+    const dt = new DataTransfer();
+    dt.items.add(f);
+    modeleCharge = null;
+    $(id).files = dt.files;
+    $(id).dispatchEvent(new Event('change'));
+    await until(() => modeleCharge);
+    await new Promise(r => setTimeout(r));
+  };
+  const model = (edit = () => {}) => file([['MODELE'], [], ['V', 'E'], [999, 'ANCIEN']], 'modele.xlsx', ws => {
+    ws['!rows'] = [{ hpt: 50 }, {}, {}, { hpt: 33 }];
+    ws.A4.z = '0.000';
+    edit(ws);
+  });
+  await test('split : modèle envoyé à part, vidé, colonnes réordonnées, dates conservées', async () => {
+    await load(file([['E', 'V', 'D'], ['A', 1, 45901], ['B', 2, 45902], ['A', 3, 45903]], 'd.xlsx', ws => {
+      ['C2', 'C3', 'C4'].forEach(a => { ws[a].z = 'dd/mm/yyyy'; });
+    }));
+    $('colSelect').value = 'E';
+    await upload('splitModelInput', model());
+    eq([$('splitModelSelect').value, $('splitBtn').disabled, $('splitModelInfo').textContent.includes('D')], ['charge', true, true]);
+    option('optSplitExtra', true);
+    try {
+      eq($('splitBtn').disabled, false);
+      const a = await (await JSZip.loadAsync(await run())).file('A.xlsx').async('uint8array');
+      const ws = XLSX.read(a, { type: 'array', cellNF: true }).Sheets.S;
+      eq(XLSX.utils.sheet_to_json(ws, { header: 1, raw: false }), [['MODELE'], [], ['V', 'E', 'D'], ['1.000', 'A', '01/09/2025'], ['3.000', 'A', '03/09/2025']]);
+      const xml = await part(a, 'xl/worksheets/sheet1.xml');
+      eq([xml.match(/ht="33"/g).length, xml.includes('ht="50"')], [2, true]);
+      for (const f of Object.values((await JSZip.loadAsync(a)).files)) if (!f.dir && (await f.async('string')).includes('ANCIEN')) throw new Error(`donnée du modèle dans ${f.name}`);
+    } finally {
+      option('optSplitExtra', false);
+      $('splitModelSelect').value = '';
+      $('splitModelSelect').dispatchEvent(new Event('change'));
+    }
+    eq([splitModele, $('splitBtn').disabled], [null, false]);
+  });
+  await test('split : modèle sans colonne commune refusé', async () => {
+    await load(file([['X', 'Y'], ['a', 1]]));
+    await upload('splitModelInput', model());
+    eq([$('splitBtn').disabled, $('splitModelInfo').textContent.includes('❌')], [true, true]);
+    $('splitModelSelect').value = '';
+    $('splitModelSelect').dispatchEvent(new Event('change'));
+    eq($('splitBtn').disabled, false);
+  });
+  await test('merge : modèle envoyé à part', async () => {
+    mergeQueue.length = 0;
+    await add([file([['E', 'V'], ['A', 1]], 'a.xlsx'), file([['E', 'V'], ['B', 2]], 'b.xlsx')], 2);
+    await upload('mergeModelInput', model());
+    eq([$('mergeModelSelect').value, $('mergeBtn').disabled], ['charge', false]);
+    eq(await merge(), [['MODELE'], [], ['V', 'E'], [1, 'A'], [2, 'B']]);
+  });
+  await test('merge : deuxième fichier choisi comme modèle, ordre des fichiers conservé', async () => {
+    mergeQueue.length = 0;
+    await add([file([['E', 'V'], ['A', 1], ['A', 5]], 'a.xlsx'), file([['V', 'E'], [2, 'B'], [4, 'B']], 'b.xlsx', ws => { ws.A2.z = ws.A3.z = '0.00'; })], 2);
+    $('mergeModelSelect').value = '1';
+    $('mergeModelSelect').dispatchEvent(new Event('change'));
+    const ws = XLSX.read(await runMerge(), { type: 'array', cellNF: true }).Sheets.S;
+    eq(XLSX.utils.sheet_to_json(ws, { header: 1, raw: false }), [['V', 'E'], ['1.00', 'A'], ['5.00', 'A'], ['2.00', 'B'], ['4.00', 'B']]);
+    removeMergeFile(1);
+    eq([$('mergeModelSelect').value, (await merge())[0]], ['0', ['E', 'V']]);
+  });
+  const set = (id, v, type = 'change') => { $(id).value = v; $(id).dispatchEvent(new Event(type)); };
+  await test('merge : suivi des établissements par nom de fichier et par colonne', async () => {
+    mergeQueue.length = 0;
+    await add([file([['E'], ['مدرسة النور']], 'مدرسة_النور.xlsx'), file([['E'], ['مدرسة النور 2']], 'مدرسة النور 2.xlsx'),
+      file([['E'], ['مدرسه النور']], 'مدرسة النور (1).xlsx'), file([['E'], ['Autre']], 'divers.xlsx')], 4);
+    set('suiviListe', 'مدرسة النور\nمدرسة النور 2\nÉcole Atlas\n\nمدرسة النور', 'input');
+    const lire = () => { const s = suiviEtablissements(); return [[...s.recus.values()].map(v => v.size), s.inconnus.length]; };
+    eq(lire(), [[2, 1, 0], 1]);
+    if (!$('suiviRapport').textContent.includes('École Atlas')) throw new Error('manquant non affiché');
+    set('suiviCol', 'E');
+    eq(lire(), [[2, 1, 0], 1]);
+    set('suiviListe', '', 'input');
+  });
+  await test('merge : correspondance proposée, appliquée seulement après confirmation', async () => {
+    mergeQueue.length = 0;
+    await add([file([['الاسم الكامل', 'رقم الهاتف'], ['a', '06']], 'a.xlsx'), file([['Nom', 'الهاتف', 'Divers'], ['b', '07', 'x']], 'b.xlsx')], 2);
+    const sels = [...document.querySelectorAll('#mergeCorr select')];
+    eq([sels.map(s => s.value), $('mergeBtn').disabled], [['الاسم الكامل', 'رقم الهاتف', ''], true]);
+    document.querySelector('#mergeCorr button').click();
+    eq($('mergeBtn').disabled, true);   // « Divers » serait perdue
+    option('optExtraCols', true);
+    try { eq(await merge(), [['الاسم الكامل', 'رقم الهاتف', 'Divers'], ['a', '06'], ['b', '07', 'x']]); }
+    finally { option('optExtraCols', false); mergeCorr.clear(); }
+  });
+  await test('split : correspondance avec les colonnes du modèle', async () => {
+    await load(file([['المؤسسة', 'Nom', 'V'], ['A', 'x', 1]]));
+    await upload('splitModelInput', file([['Ecole', 'Nom complet', 'V']], 'm.xlsx'));
+    eq($('splitBtn').disabled, true);
+    document.querySelector('#splitCorr button').click();
+    eq($('splitBtn').disabled, false);
+    eq(rowsOf(sheet(await (await JSZip.loadAsync(await run())).file('A.xlsx').async('uint8array'))), [['Ecole', 'Nom complet', 'V'], ['A', 'x', 1]]);
+    splitCorr.clear();
+    set('splitModelSelect', '');
+  });
+  await test('merge : contrôle qualité avec fichier et ligne', async () => {
+    mergeQueue.length = 0;
+    await add([file([['Massar', 'N'], ['A123456789', 'x'], ['12', '']], 'a.xlsx'), file([['Massar'], ['a123456789']], 'b.xlsx')], 2);
+    eq($('mQualCol').value, 'Massar');
+    eq(anomaliesFusion('Massar'), [['خانة فارغة', 'a.xlsx', 3, 'N', ''], ['رمز غير صالح', 'a.xlsx', 3, 'Massar', '12'], ['عمود غير موجود', 'b.xlsx', '', 'N', ''],
+      ['رمز مكرر', 'a.xlsx', 2, 'Massar', 'A123456789'], ['رمز مكرر', 'b.xlsx', 2, 'Massar', 'a123456789']]);
+    verifierQualiteFusion();
+    blob = null;
+    document.querySelector('#mQualReport button').click();
+    eq(rowsOf(sheet(await blob.arrayBuffer())).length, 6);
+  });
+  await test('split : noms de fichiers personnalisés', async () => {
+    await load(file([['E', 'Ville', 'N'], ['A', 'X/Y', 1], ['A', 'X/Y', 2], ['B', 'Z', 3]], 'src.xlsx'));
+    set('nameTpl', 'لائحة_{E}_{ville}_{الرقم}_{الملف}.xlsx', 'input');
+    try {
+      eq(Object.keys((await JSZip.loadAsync(await run())).files), ['لائحة_A_X_Y_1_src.xlsx', 'لائحة_B_Z_2_src.xlsx']);
+      set('nameTpl', '{N}', 'input');
+      eq($('splitBtn').disabled, true);
+      set('nameTpl', '{Inconnu}', 'input');
+      eq([$('splitBtn').disabled, $('namePreview').textContent.includes('{Inconnu}')], [true, true]);
+    } finally { set('nameTpl', '', 'input'); }
+    eq($('splitBtn').disabled, false);
+  });
+  await test('split : tri, formules et zones suivant les lignes', async () => {
+    await load(file([['E', 'N', 'V', 'D'], ['B', 'c', 10, 20], ['A', 'z', 9, 18], ['B', '', 2, 4], ['A', 'b', 30, 60], ['B', 'a', 1, 2]], 't.xlsx', ws => {
+      [2, 3, 4, 5, 6].forEach(r => { ws['D' + r].f = `C${r}*2`; });
+      ws.B6.l = { Target: 'http://a.test/' };
+    }));
+    set('triCol', 'N');
+    let zip = await JSZip.loadAsync(await run());
+    const b = await zip.file('B.xlsx').async('uint8array');
+    eq(rowsOf(sheet(b)), [['E', 'N', 'V', 'D'], ['B', 'a', 1, 2], ['B', 'c', 10, 20], ['B', '', 2, 4]]);
+    eq([sheet(b).D2.f, sheet(b).D4.f, sheet(b).B2.l?.Target, sheet(b).B4?.l ?? null], ['C2*2', 'C4*2', 'http://a.test/', null]);
+    set('triCol', 'V'); set('triSens', 'desc');
+    zip = await JSZip.loadAsync(await run());
+    eq(rowsOf(sheet(await zip.file('A.xlsx').async('uint8array'))).map(r => r[2]), ['V', 30, 9]);
+    set('triSens', 'asc');
+  });
+  await test('merge : tri de toutes les lignes sur deux colonnes, formules du modèle recopiées', async () => {
+    mergeQueue.length = 0;
+    await add([file([['E', 'N', 'V', 'D'], ['B', 'x', 1, 2], ['A', 'y', 2, 4]], 'a.xlsx', ws => { ws.D2.f = 'C2*2'; ws.D3.f = 'C3*2'; }),
+      file([['E', 'N', 'V', 'D'], ['B', 'a', 3, ''], ['A', 'z', 4, 99]], 'b.xlsx')], 2);
+    set('mTriCol', 'E'); set('mTriCol2', 'N');
+    const ws = XLSX.read(await runMerge(), { type: 'array', sheetStubs: true }).Sheets.S;
+    eq(rowsOf(ws).slice(1).map(r => r.slice(0, 3)), [['A', 'y', 2], ['A', 'z', 4], ['B', 'a', 3], ['B', 'x', 1]]);
+    // La valeur 99, saisie par l'école, n'est pas remplacée
+    eq(['D2', 'D3', 'D4', 'D5'].map(c => ws[c].f ?? ws[c].v), ['C2*2', 99, 'C4*2', 'C5*2']);
+    set('mTriCol', ''); set('mTriCol2', '');
+  });
+  await test('modèle : fonctions récentes, textes calculés et coefficient de l’en-tête', async () => {
+    await load(file([['E', 'V'], ['A', 5], ['A', 15]]));
+    await upload('splitModelInput', file([['Coef', 3], ['E', 'V', 'R', 'T'], ['x', 1, 3, 'ok']], 'm.xlsx', ws => {
+      ws.C3.f = '_xlfn.IFS(B3>0,B3*$B$1)'; ws.D3.f = 'IF(B3>9,"B3 ok","non")';
+    }));
+    set('splitModelSelect', 'charge');
+    const a = await (await JSZip.loadAsync(await run())).file('A.xlsx').async('uint8array');
+    const xml = await part(a, 'xl/worksheets/sheet1.xml');
+    eq(['<f>_xlfn.IFS(B4&gt;0,B4*$B$1)</f>', '<f>IF(B4&gt;9,"B3 ok","non")</f>'].filter(f => !xml.includes(f)), []);
+    if (!(await part(a, 'xl/workbook.xml')).includes('fullCalcOnLoad="1"')) throw new Error('recalcul non demandé');
+    set('splitModelSelect', '');
+  });
+  const outils = async (a, b, op) => {
+    cotes.A = cotes.B = null;
+    chargerCote('A', a); chargerCote('B', b);
+    await until(() => cotes.A?.headers && cotes.B?.headers);
+    set('oOp', op);
+  };
+  const lancer = async () => { blob = null; await lancerOutil(); if (!blob) throw new Error($('oResult').textContent); return blob.arrayBuffer(); };
+  await test('outils : compléter un fichier par le code', async () => {
+    await outils(
+      file([['Massar', 'N', 'Tel'], ['A1', 'x', ''], ['a2 ', 'y', '05'], ['A3', 'z', ''], ['A4', 'w', '']], 'a.xlsx', ws => { ws['!cols'] = [{ wch: 33 }]; }),
+      file([['Nom', 'رمز مسار', 'tel', 'Date'], ['?', 'A2', '09', 45901], ['?', 'A1', '0612', 45902], ['?', 'A3', '1', 1], ['?', 'A3', '2', 1], ['?', 'A9', '3', 1]], 'b.xlsx',
+        ws => { ws.D2.z = ws.D3.z = 'dd/mm/yyyy'; }), 'completer');
+    eq([$('oKeyA').value, $('oKeyB').value, $('oBtn').disabled], ['Massar', 'رمز مسار', true]);
+    document.querySelectorAll('#oCols input').forEach(i => { if (i.value !== 'Nom') i.click(); });
+    let data = await lancer();
+    const lire = d => XLSX.utils.sheet_to_json(XLSX.read(d, { type: 'array', cellNF: true }).Sheets.S, { header: 1, raw: false, defval: '' });
+    eq(lire(data), [['Massar', 'N', 'Tel', 'Date'], ['A1', 'x', '0612', '02/09/2025'], ['a2 ', 'y', '05', '01/09/2025'], ['A3', 'z', '', ''], ['A4', 'w', '', '']]);
+    if (!(await part(data, 'xl/worksheets/sheet1.xml')).includes('<cols>')) throw new Error('mise en forme perdue');
+    eq(['A4', 'A3', 'A9'].filter(k => !$('oResult').textContent.includes(k)), []);
+    option('oRemplacer', true);
+    data = await lancer();
+    option('oRemplacer', false);
+    eq(lire(data)[2][2], '09');
+  });
+  await test('outils : comparer deux versions', async () => {
+    await outils(
+      file([['Massar', 'N', 'Note', 'D'], ['A1', 'x', 5, 45901], ['A2', 'y', 7, 1], ['A3', 'z', 1, 1], ['A5', 'd', 1, 1], ['A5', 'd', 1, 1]], 'v1.xlsx', ws => { ws.D2.z = 'dd/mm/yyyy'; }),
+      file([['N', 'Massar', 'Note', 'D'], ['x', 'a1', '5', '01/09/2025'], ['y2', 'A2', 8, 1], ['n', 'A4', 2, 1], ['d', 'A5', 1, 1]], 'v2.xlsx'), 'comparer');
+    const wb = XLSX.read(await lancer(), { type: 'array' });
+    eq(wb.SheetNames, ['ملخص', 'مضافة', 'محذوفة', 'معدلة', 'مكررة']);
+    eq(['مضافة', 'محذوفة', 'معدلة', 'مكررة'].map(n => rowsOf(wb.Sheets[n]).slice(1)),
+      [[['n', 'A4', 2, 1]], [['A3', 'z', 1, 1]], [['A2', 'N', 'y', 'y2'], ['A2', 'Note', 7, 8]], [['A5', 2, 1]]]);
+  });
+  await test('sécurité : HTML des fichiers non exécuté', async () => {
+    window.pwned = 0;
+    const bad = '<img src=x onerror="window.pwned=1">';
+    const fmt = ws => { ws.A2.z = '0.0'; };
+    await load(file([[bad, 'V'], [1, 1]], 't.xlsx', fmt));
+    mergeQueue.length = 0;
+    await add([file([[bad], [1]], bad + '.xlsx', fmt)], 1);
+    await add([file([[bad + '2'], [1]], bad + '2.xlsx', fmt)], 2);
+    await outils(file([[bad, 'V'], [bad, 1]], bad + '.xlsx'), file([[bad, 'V'], [bad, 2]], 'b.xlsx'), 'comparer');
+    await lancer();
+    verifierQualiteFusion();
+    set('suiviListe', bad, 'input');
+    set('suiviListe', '', 'input');
+    await new Promise(r => setTimeout(r, 300));
+    eq([window.pwned, document.querySelectorAll('img').length], [0, 0]);
+  });
+  return results;
+}
+document.getElementById('app').onload = async e => {
+  const out = document.getElementById('out');
+  try { out.textContent = (await e.target.contentWindow.eval(`(${suite})()`)).join('\n') + '\nTERMINÉ'; }
+  catch (err) { out.textContent = `ÉCHEC : ${err.message}\nTERMINÉ`; }
+};
+</script>

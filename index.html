@@ -19,8 +19,6 @@
        Si le dossier vendor/ manque, app.js les charge depuis le CDN (connexion requise). -->
   <script src="vendor/xlsx.full.min.js"></script>
   <script src="vendor/jszip.min.js"></script>
-  <!-- ExcelJS : écrit les fichiers produits en gardant la mise en forme du fichier d'origine (gabarit) -->
-  <script src="vendor/exceljs.min.js"></script>
 </head>
 <body>
 
@@ -37,8 +35,9 @@
      SÉLECTEUR DE MODE
 ══════════════════════════ -->
 <div class="mode-switcher">
-  <button class="mode-btn active" onclick="switchMode('split')">✂️ تقسيم الملف</button>
-  <button class="mode-btn"        onclick="switchMode('merge')">🔗 تجميع الملفات</button>
+  <button class="mode-btn active" data-mode="split" onclick="switchMode('split')">✂️ تقسيم الملف</button>
+  <button class="mode-btn"        data-mode="merge" onclick="switchMode('merge')">🔗 تجميع الملفات</button>
+  <button class="mode-btn"        data-mode="tools" onclick="switchMode('tools')">🧰 إكمال ومقارنة</button>
 </div>
 
 <!-- ══════════════════════════
@@ -123,8 +122,19 @@
       <!-- Valeurs presque identiques (ex. مدرسة / مدرسه) : avertissement -->
       <div class="warn-box" id="similarBox"></div>
 
+      <!-- Modèle : fichier d'origine ou fichier envoyé à part -->
+      <label class="label label-2" for="splitModelSelect">النموذج المستعمل للملفات الناتجة</label>
+      <div class="hr-ctrl">
+        <select id="splitModelSelect"></select>
+        <button class="hr-apply" onclick="document.getElementById('splitModelInput').click()">📄 رفع نموذج</button>
+        <input type="file" id="splitModelInput" class="hidden" accept=".xlsx,.xlsm,.xltx,.xls">
+      </div>
+      <div class="filtre-resume" id="splitModelInfo" role="status"></div>
+      <div class="corr hidden" id="splitCorr"></div>
+
       <!-- Options de découpage (toutes désactivées par défaut) -->
       <div class="options" id="splitOptions">
+        <label id="splitExtraLbl" class="hidden"><input type="checkbox" id="optSplitExtra" data-memo> إضافة الأعمدة غير الموجودة في النموذج في آخر الجدول</label>
         <label><input type="checkbox" id="optSummary" data-memo> إضافة ملف ملخص (عدد الصفوف لكل مجموعة)</label>
         <label><input type="checkbox" id="optOneBook" data-memo> ملف Excel واحد: ورقة لكل مجموعة (بدل ملف ZIP)</label>
         <label><input type="checkbox" id="optUnifier" data-memo> دمج القيم المتشابهة في ملف واحد (يُسمّى بالشكل الأكثر تكراراً)</label>
@@ -139,6 +149,25 @@
         </div>
         <div class="filtre-vals" id="filterVals"></div>
         <div class="filtre-resume" id="filterResume"></div>
+      </div>
+
+      <!-- Tri (aucun par défaut) -->
+      <div class="filtre"><div class="filtre-ctrl">
+        <label for="triCol">ترتيب الصفوف حسب:</label>
+        <select id="triCol"></select>
+        <label for="triCol2">ثم:</label>
+        <select id="triCol2"></select>
+        <select id="triSens" aria-label="اتجاه الترتيب"><option value="asc">تصاعدي</option><option value="desc">تنازلي</option></select>
+      </div></div>
+
+      <!-- Nom des fichiers du ZIP -->
+      <div class="filtre" id="nameLbl">
+        <div class="filtre-ctrl">
+          <label for="nameTpl">اسم الملفات الناتجة:</label>
+          <input type="text" id="nameTpl" data-memo class="champ" placeholder="{المجموعة}" aria-describedby="nameAide">
+        </div>
+        <div class="aide" id="nameAide">مثال: لائحة_{المجموعة}_2026 — يمكن استعمال {المجموعة} و{الرقم} و{الملف} أو اسم أي عمود بين قوسين { }</div>
+        <div class="filtre-resume" id="namePreview" role="status"></div>
       </div>
 
       <!-- Rapport qualité (lecture seule : ne modifie pas les fichiers produits) -->
@@ -190,12 +219,23 @@
         <input type="number" id="mHeaderCountInput" data-memo class="hr-input" value="1" min="1" max="10">
         <button class="hr-apply" onclick="appliquerEnTeteMerge()">↩ تطبيق</button>
       </div>
+      <div class="hr-preview m-sheet" id="mHrPreview"></div>
 
       <span class="label">الورقة المراد تجميعها</span>
       <select id="mSheetSelect" class="m-sheet"></select>
 
       <span class="label">الملفات المحددة</span>
       <div class="file-list" id="mergeFileList"></div>
+
+      <!-- Modèle : un des fichiers de la liste ou un fichier envoyé à part -->
+      <label class="label label-2" for="mergeModelSelect">النموذج المستعمل للملف الناتج</label>
+      <div class="hr-ctrl">
+        <select id="mergeModelSelect"></select>
+        <button class="hr-apply" onclick="document.getElementById('mergeModelInput').click()">📄 رفع نموذج</button>
+        <input type="file" id="mergeModelInput" class="hidden" accept=".xlsx,.xlsm,.xltx,.xls">
+      </div>
+      <div class="filtre-resume" id="mergeModelInfo" role="status"></div>
+      <div class="corr hidden" id="mergeCorr"></div>
 
       <div class="warn-box" id="mergeWarnBox"></div>
 
@@ -213,13 +253,44 @@
       <!-- Options de fusion (toutes désactivées par défaut) -->
       <div class="options">
         <label><input type="checkbox" id="optSource" data-memo> إضافة عمود «الملف المصدر» (اسم الملف الأصلي لكل صف)</label>
-        <label><input type="checkbox" id="optExtraCols" data-memo> إضافة الأعمدة غير الموجودة في الملف الأول في آخر الجدول</label>
+        <label><input type="checkbox" id="optExtraCols" data-memo> إضافة الأعمدة غير الموجودة في النموذج في آخر الجدول</label>
         <label><input type="checkbox" id="optDedup" data-memo> حذف الصفوف المكررة حسب العمود:
           <select id="mDedupCol"></select></label>
       </div>
 
+      <!-- Tri (aucun par défaut) -->
+      <div class="filtre"><div class="filtre-ctrl">
+        <label for="mTriCol">ترتيب الصفوف حسب:</label>
+        <select id="mTriCol"></select>
+        <label for="mTriCol2">ثم:</label>
+        <select id="mTriCol2"></select>
+        <select id="mTriSens" aria-label="اتجاه الترتيب"><option value="asc">تصاعدي</option><option value="desc">تنازلي</option></select>
+      </div></div>
+
+      <!-- Établissements attendus -->
+      <details class="qual">
+        <summary>🏫 تتبع المؤسسات: من أرسل ملفه ومن لم يرسله</summary>
+        <label class="label label-2" for="suiviListe">المؤسسات المنتظرة — اسم واحد في كل سطر (يمكن لصق عمود من Excel)</label>
+        <textarea id="suiviListe" data-memo class="champ" rows="5"></textarea>
+        <div class="qual-ctrl">
+          <label for="suiviCol">البحث عن المؤسسة في:</label>
+          <select id="suiviCol"></select>
+        </div>
+        <div class="qual-report" id="suiviRapport" role="status"></div>
+      </details>
+
+      <!-- Qualité des fichiers reçus (lecture seule) -->
+      <div class="qual">
+        <div class="qual-ctrl">
+          <label for="mQualCol">🔍 جودة البيانات — عمود رمز مسار:</label>
+          <select id="mQualCol"></select>
+          <button class="hr-apply" onclick="verifierQualiteFusion()">فحص</button>
+        </div>
+        <div class="qual-report" id="mQualReport" role="status"></div>
+      </div>
+
       <div class="fmt-preview" style="margin-top:1rem">
-        <div class="fmt-header">تنسيقات الأعمدة — مأخوذة من الملف الأول</div>
+        <div class="fmt-header">تنسيقات الأعمدة — مأخوذة من النموذج</div>
         <div class="fmt-list" id="mergeFmtList"></div>
       </div>
 
@@ -236,12 +307,79 @@
 
   </div><!-- /mergeSection -->
 
+
+  <!-- ───────────── MODE OUTILS : compléter, comparer ───────────── -->
+  <div class="section" id="toolsSection">
+
+    <div class="card">
+      <div class="dropzone" id="oDropA" onclick="document.getElementById('oInputA').click()">
+        <input type="file" id="oInputA" accept=".xlsx,.xls,.csv">
+        <div class="dz-title" id="oTitleA">📂 اختر الملف أو اسحبه هنا</div>
+        <div class="dz-sub">الملف الأول: الملف المراد إكماله، أو النسخة القديمة</div>
+      </div>
+      <div class="hidden" id="oConfA">
+        <label class="label label-2" for="oSheetA">الورقة</label>
+        <select id="oSheetA"></select>
+        <div class="hr-ctrl label-2">
+          <label class="hr-lbl" for="oRowA">سطر رأس الجدول</label>
+          <input type="number" id="oRowA" class="hr-input" value="1" min="1">
+          <label class="hr-lbl" for="oNbA">عدد الأسطر</label>
+          <input type="number" id="oNbA" class="hr-input" value="1" min="1" max="10">
+        </div>
+        <div class="hr-preview label-2" id="oPreviewA"></div>
+        <label class="label label-2" for="oKeyA">العمود المشترك (رمز مسار مثلاً)</label>
+        <select id="oKeyA"></select>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="dropzone" id="oDropB" onclick="document.getElementById('oInputB').click()">
+        <input type="file" id="oInputB" accept=".xlsx,.xls,.csv">
+        <div class="dz-title" id="oTitleB">📂 اختر الملف أو اسحبه هنا</div>
+        <div class="dz-sub">الملف الثاني: مصدر المعلومات، أو النسخة الجديدة</div>
+      </div>
+      <div class="hidden" id="oConfB">
+        <label class="label label-2" for="oSheetB">الورقة</label>
+        <select id="oSheetB"></select>
+        <div class="hr-ctrl label-2">
+          <label class="hr-lbl" for="oRowB">سطر رأس الجدول</label>
+          <input type="number" id="oRowB" class="hr-input" value="1" min="1">
+          <label class="hr-lbl" for="oNbB">عدد الأسطر</label>
+          <input type="number" id="oNbB" class="hr-input" value="1" min="1" max="10">
+        </div>
+        <div class="hr-preview label-2" id="oPreviewB"></div>
+        <label class="label label-2" for="oKeyB">العمود المشترك (رمز مسار مثلاً)</label>
+        <select id="oKeyB"></select>
+      </div>
+    </div>
+
+    <div class="card hidden" id="oConfig">
+      <label class="label" for="oOp">العملية</label>
+      <select id="oOp">
+        <option value="completer">إكمال الملف الأول بأعمدة من الملف الثاني</option>
+        <option value="comparer">مقارنة النسختين: المضاف والمحذوف والمعدل</option>
+      </select>
+      <div id="oCompleter">
+        <span class="label label-2">أعمدة الملف الثاني المراد إضافتها</span>
+        <div class="filtre-vals" id="oCols"></div>
+        <div class="options">
+          <label><input type="checkbox" id="oRemplacer"> استبدال القيم المختلفة الموجودة (افتراضياً تُملأ الخانات الفارغة فقط)</label>
+        </div>
+      </div>
+      <div class="qual-report" id="oResult" role="status"></div>
+      <button class="btn btn-primary" id="oBtn" onclick="lancerOutil()"></button>
+    </div>
+
+  </div><!-- /toolsSection -->
+
 </div><!-- /container -->
 
 <footer>يعمل محلياً في المتصفح — لا يُرسَل أي بيان لخادم خارجي</footer>
 
 <!-- ── Logique applicative ── -->
+<script src="template.js"></script>
 <script src="app.js"></script>
+<script src="outils.js"></script>
 
 </body>
 </html>
