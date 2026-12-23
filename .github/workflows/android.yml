@@ -1,0 +1,82 @@
+# Construit l'APK, le teste dans un émulateur, puis le publie (branche main seulement).
+name: APK Android
+on:
+  push:
+    branches: [main, android]
+    paths-ignore: ['README.md']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: android-${{ github.ref }}
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Construire
+        env:
+          CLE_B64: ${{ secrets.ANDROID_CLE }}
+          CLE_MOT_DE_PASSE: ${{ secrets.ANDROID_MOT_DE_PASSE }}
+          CLE_ALIAS: xlsman
+          CLE: ${{ runner.temp }}/xlsman.p12
+        run: |
+          mkdir -p sortie
+          trap 'rm -f "$CLE"' EXIT
+          base64 -d <<< "$CLE_B64" > "$CLE"
+          android/construire.sh sortie/Xlsman.apk ${{ github.run_number }}
+
+      # Même application, mais pilotable par les tests ; signée avec une clé jetable, jamais publiée
+      - name: Construire la version de test
+        env:
+          CLE: ${{ runner.temp }}/essai.p12
+          CLE_ALIAS: essai
+          CLE_MOT_DE_PASSE: essai-jetable
+        run: |
+          keytool -genkeypair -storetype PKCS12 -keystore "$CLE" -alias essai -storepass "$CLE_MOT_DE_PASSE" -keyalg RSA -dname CN=essai
+          android/construire.sh ${{ runner.temp }}/essai.apk 1 --debug-mode
+
+      - name: Démarrer un émulateur
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          b=$ANDROID_HOME/cmdline-tools/latest/bin
+          $b/sdkmanager --install emulator platform-tools 'system-images;android-34;google_apis;x86_64' > /dev/null
+          echo no | $b/avdmanager create avd -n t -k 'system-images;android-34;google_apis;x86_64' -d pixel_6
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          nohup $ANDROID_HOME/emulator/emulator -avd t -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 3072 > "$RUNNER_TEMP/emulateur.log" 2>&1 &
+          timeout 400 $ANDROID_HOME/platform-tools/adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+
+      - name: Tester
+        run: |
+          adb install -r "$RUNNER_TEMP/essai.apk"
+          node android/tester.mjs sortie/tests
+          # L'APK à publier démarre aussi
+          adb uninstall ma.xlsman
+          adb install sortie/Xlsman.apk
+          adb logcat -c
+          adb shell am start -W -n ma.xlsman/.MainActivity
+          sleep 6
+          adb exec-out screencap -p > sortie/tests/4-apk-final.png
+          adb shell pidof ma.xlsman
+          ! adb logcat -d -s AndroidRuntime:E | grep -A5 'FATAL'
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apk-et-tests
+          path: sortie
+          retention-days: 14
+
+      - name: Publier
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "android-${{ github.run_number }}" sortie/Xlsman.apk -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Xlsman pour Android — version 1.${{ github.run_number }}" \
+            --notes "Téléchargez **Xlsman.apk** sur le téléphone (Android 8 ou plus récent), puis ouvrez-le pour l'installer. / حمّل Xlsman.apk على الهاتف ثم افتحه للتثبيت."

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <color name="bleu">#1F4E79</color>
+  <style name="Xlsman" parent="@android:style/Theme.Material.Light.NoActionBar">
+    <item name="android:colorPrimary">@color/bleu</item>
+    <item name="android:colorAccent">@color/bleu</item>
+    <item name="android:statusBarColor">@color/bleu</item>
+  </style>
+</resources>

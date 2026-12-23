@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- icone : icons/icon-512.png, copiée par construire.sh -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android" android:drawable="@drawable/icone" android:inset="16.7%"/>

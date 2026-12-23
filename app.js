@@ -186,12 +186,34 @@ function remplirColonnes(id, cols, vide) {
 
 /** Télécharger un contenu produit dans la page. */
 function telecharger(contenu, nom, type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
+  const blob = contenu instanceof Blob ? contenu : new Blob([contenu], { type });
+  if (window.PontAndroid) { enregistrerAndroid(blob, nom); return; }
   const a = Object.assign(document.createElement('a'), {
-    href     : URL.createObjectURL(contenu instanceof Blob ? contenu : new Blob([contenu], { type })),
+    href     : URL.createObjectURL(blob),
     download : nom,
   });
   a.click();
   URL.revokeObjectURL(a.href);
+}
+
+/** Application Android (android/) : le téléchargement est confié à l'application, morceau par morceau. */
+let envoiAndroid = Promise.resolve();   // un seul fichier à la fois
+function enregistrerAndroid(blob, nom) {
+  const morceau = 3 * 2 ** 18;
+  const base64  = b => new Promise((ok, ko) => {
+    const r = new FileReader();
+    r.onload  = () => ok(r.result.slice(r.result.indexOf(',') + 1));
+    r.onerror = () => ko(r.error);
+    r.readAsDataURL(b);
+  });
+  envoiAndroid = envoiAndroid.then(async () => {
+    let ok = PontAndroid.commencer(nom, blob.type || 'application/zip');
+    for (let i = 0; ok && i < blob.size; i += morceau) ok = PontAndroid.ecrire(await base64(blob.slice(i, i + morceau)));
+    if (!ok || !PontAndroid.terminer()) throw new Error('écriture refusée');
+  }).catch(err => {
+    console.error(err);
+    alert(`❌ ${nom}\nتعذّر حفظ الملف — تأكد من وجود مساحة كافية ومن السماح للتطبيق بالوصول إلى الملفات`);
+  });
 }
 
 /**

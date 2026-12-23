@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pas de permission INTERNET : l'application ne peut envoyer aucun fichier. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="ma.xlsman">
+  <!-- Android 8 et 9 seulement : écrire dans le dossier Téléchargements -->
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
+  <application
+      android:label="Xlsman"
+      android:icon="@mipmap/ic_launcher"
+      android:theme="@style/Xlsman"
+      android:supportsRtl="true"
+      android:allowBackup="false">
+    <activity
+        android:name=".MainActivity"
+        android:exported="true"
+        android:launchMode="singleTask"
+        android:windowSoftInputMode="adjustResize"
+        android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density|fontScale|locale|layoutDirection">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>
